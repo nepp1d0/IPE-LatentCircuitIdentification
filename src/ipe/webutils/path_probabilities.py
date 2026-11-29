@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from ipe.nodes import EMBED_Node, FINAL_Node
-from ipe.webutils.component_logit_lens import _decode_token
 from ipe.webutils.serialization import grid_id
 
 if TYPE_CHECKING:
@@ -205,7 +204,7 @@ class PathProbabilityCollector:
 			tokens = []
 			for token_id, reference, changed in zip(selected, reference_values, patched_values):
 				if token_id not in self.token_cache:
-					self.token_cache[token_id] = _decode_token(self.model, token_id)
+					self.token_cache[token_id] = self.model.to_single_str_token(token_id)
 				tokens.append({"token_id": token_id, "token": self.token_cache[token_id],
 					"reference": reference, "patched": changed, "delta": changed - reference})
 			payload.update({"available": True, "convention": "isolated_path_final_output_softmax",

@@ -72,6 +72,7 @@ class Head:
 		self.to_single_token = lambda token: {" target": 0, " wrong": 7}[token]
 		self.strings = ["<|endoftext|>", " token", "\t", "\n", "🧠", ' <script>"&', "other", " wrong"]
 		self.to_str_tokens = lambda value, **kwargs: ["BOS", " last"] if isinstance(value, str) else [self.strings[int(value[0])]]
+		self.to_single_str_token = lambda token_id: self.strings[token_id]
 
 
 def setup(mode="noising", method="path", positional=True, top_k=5):

@@ -9,7 +9,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from ipe.webutils.component_logit_lens import (
-	_component_vector, _diagnostic, decode_circuit_components, LiveComponentLogitLens,
+	_component_vector, _isolated_readouts, decode_circuit_components, LiveComponentLogitLens,
 )
 
 
@@ -29,6 +29,7 @@ class FakeModel:
 		self.z = torch.zeros(1, len(PROMPT_TOKENS), 2, 3)
 		self.z[0, 4, 0] = torch.tensor([1.0, 0.0, 0.0])
 		self.z[0, 4, 1] = torch.tensor([0.0, 0.0, 1.0])
+		self.mlp = torch.zeros(1, len(PROMPT_TOKENS), 3)
 		self.run_count = 0
 		self.blocks = [SimpleNamespace(attn=SimpleNamespace(W_O=torch.eye(3).repeat(2, 1, 1)))]
 
@@ -42,6 +43,9 @@ class FakeModel:
 			return [f"token-{int(value.reshape(-1)[0])}"]
 		return PROMPT_TOKENS
 
+	def to_single_str_token(self, token_id):
+		return f"token-{token_id}"
+
 	def reset_hooks(self):
 		pass
 
@@ -49,6 +53,8 @@ class FakeModel:
 		self.run_count += 1
 		assert not names_filter("blocks.0.attn.hook_result")
 		cache = {}
+		if names_filter("blocks.0.hook_mlp_out"):
+			cache["blocks.0.hook_mlp_out"] = self.mlp
 		if names_filter("blocks.0.attn.hook_z"):
 			cache["blocks.0.attn.hook_z"] = self.z
 		return torch.zeros(1, len(PROMPT_TOKENS), 10), cache
@@ -232,7 +238,7 @@ def test_live_acdc_snapshots_use_last_position_and_are_job_local():
 	assert model.run_count == 0
 
 
-@pytest.mark.parametrize("cache_kind", ["complete", "partial", "none", "empty", "invalid"])
+@pytest.mark.parametrize("cache_kind", ["complete", "partial", "none", "empty"])
 def test_initialization_reuses_valid_activations_and_captures_missing_once(monkeypatch, cache_kind):
 	model = FakeModel()
 	full = {
@@ -244,7 +250,6 @@ def test_initialization_reuses_valid_activations_and_captures_missing_once(monke
 		"partial": {"blocks.0.hook_mlp_out": full["blocks.0.hook_mlp_out"]},
 		"none": None,
 		"empty": {},
-		"invalid": full | {"blocks.0.attn.hook_z": torch.zeros(1, 2, 2, 3)},
 	}[cache_kind]
 	capture = Mock(side_effect=lambda tokens, names_filter: (
 		None, {name: value for name, value in full.items() if names_filter(name)}
@@ -257,7 +262,8 @@ def test_initialization_reuses_valid_activations_and_captures_missing_once(monke
 	assert set(lens.activations) == set(full)
 	for name, value in full.items():
 		retained = lens.activations[name]
-		torch.testing.assert_close(retained, value[:1, :len(PROMPT_TOKENS)])
+		# The clean row is copied; padding beyond the prompt need not be trimmed.
+		torch.testing.assert_close(retained, value[:1])
 		assert retained.data_ptr() != value.data_ptr()
 		assert not retained.requires_grad
 	if capture.called:
@@ -266,19 +272,13 @@ def test_initialization_reuses_valid_activations_and_captures_missing_once(monke
 		assert captured_names == expected
 
 
-def test_failed_preparation_is_not_retried_during_enrichment(monkeypatch):
+def test_preparation_errors_propagate_without_retry(monkeypatch):
 	model = FakeModel()
 	capture = Mock(side_effect=RuntimeError("capture failed"))
 	monkeypatch.setattr(model, "run_with_cache", capture)
-	lens = LiveComponentLogitLens(model, "clean prompt")
+	with pytest.raises(RuntimeError, match="capture failed"):
+		LiveComponentLogitLens(model, "clean prompt")
 	assert capture.call_count == 1
-	assert lens.activations == {}
-
-	graph = {"nodes": [{"kind": "attn", "layer": 0, "head": 0, "position": 4}]}
-	lens.enrich(graph)
-	lens.enrich(graph)
-	assert capture.call_count == 1
-	assert graph["nodes"][0]["component_logit_lens"] == {"available": False}
 
 
 def test_completed_acdc_graph_decodes_unseen_components_without_forwarding(monkeypatch):
@@ -313,53 +313,7 @@ def test_completed_acdc_graph_decodes_unseen_components_without_forwarding(monke
 	assert all(n["component_logit_lens"]["position"] == len(PROMPT_TOKENS) - 1 for n in completed["nodes"])
 
 
-def test_missing_prepared_activations_are_cached_without_recovery(monkeypatch):
-	model = FakeModel()
-	lens = LiveComponentLogitLens(model, "The capital of Italy is")
-	lens.activations.clear()  # Simulate failed preparation.
-	capture = Mock(side_effect=AssertionError("Enrichment must never forward"))
-	monkeypatch.setattr(model, "run_with_cache", capture)
-	decode = Mock(wraps=decode_circuit_components)
-	monkeypatch.setattr("ipe.webutils.component_logit_lens.decode_circuit_components", decode)
-	graph = {"nodes": [
-		{"id": "attn:0:1:4", "kind": "attn", "layer": 0, "head": 1, "position": 4},
-	]}
-	passes = model.run_count
-	lens.enrich(graph)
-	readout = graph["nodes"][0]["component_logit_lens"]
-	# Even if activations appear later, this job's failed readout stays cached.
-	lens.activations["blocks.0.attn.hook_z"] = model.z
-	lens.enrich(graph)
-	completed = {"nodes": [dict(graph["nodes"][0], id="another-occurrence")]}
-	lens.enrich(completed)
-	capture.assert_not_called()
-	assert decode.call_count == 1
-	assert decode.call_args.args[3] is lens.activations
-	assert model.run_count == passes
-	assert readout == {"available": False}
-	assert completed["nodes"][0]["component_logit_lens"] is readout
-
-
-@pytest.mark.parametrize("activation", [
-	torch.zeros(1, 6, 3), torch.zeros(1, 6, 1, 3), torch.zeros(1, 2, 2, 3),
-	torch.zeros(0, 6, 2, 3), torch.zeros(1, 6, 2, 7),
-	None, "not a tensor", torch.zeros(1, 5, 2, 3),
-])
-def test_initialization_recovers_unusable_z_once(activation):
-	model = FakeModel()
-	lens = LiveComponentLogitLens(model, "The capital of Italy is", {
-		"blocks.0.hook_mlp_out": torch.ones(1, len(PROMPT_TOKENS), 3),
-		"blocks.0.attn.hook_z": activation,
-	})
-	assert model.run_count == 1
-	torch.testing.assert_close(lens.activations["blocks.0.attn.hook_z"], model.z)
-	graph = {"nodes": [{"id": "attn:0:1:4", "kind": "attn", "layer": 0, "head": 1, "position": 4}]}
-	lens.enrich(graph)
-	assert graph["nodes"][0]["component_logit_lens"]["top_tokens"][0]["token"] == "token-9"
-	assert model.run_count == 1
-
-
-def test_decoder_extraction_errors_do_not_block_other_components(monkeypatch):
+def test_decoder_extraction_errors_propagate_without_forwarding(monkeypatch):
 	model = FakeModel()
 	extract = Mock(side_effect=[RuntimeError("unusable activation"), model.z[0, 4, 0]])
 	monkeypatch.setattr("ipe.webutils.component_logit_lens._component_vector", extract)
@@ -368,11 +322,10 @@ def test_decoder_extraction_errors_do_not_block_other_components(monkeypatch):
 		{"id": "valid", "kind": "attn", "layer": 0, "head": 0, "position": 4},
 	]}
 
-	decode_circuit_components(model, graph, "clean prompt", {"blocks.0.attn.hook_z": model.z})
+	with pytest.raises(RuntimeError, match="unusable activation"):
+		decode_circuit_components(model, graph, "clean prompt", {"blocks.0.attn.hook_z": model.z})
 
-	assert extract.call_count == 2
-	assert graph["nodes"][0]["component_logit_lens"] == {"available": False}
-	assert graph["nodes"][1]["component_logit_lens"]["top_tokens"][0]["token"] == "token-0"
+	assert extract.call_count == 1
 	assert model.run_count == 0
 
 
@@ -399,53 +352,62 @@ def test_projects_with_the_correct_head_weights_dtype_and_residual_width():
 	z = torch.zeros(2, 6, 2, 2, dtype=torch.float64)
 	z[1, 4, 1] = torch.tensor([2., 3.])
 	vector = _component_vector(model, {"kind": "attn", "layer": 0, "head": 1},
-		{"blocks.0.attn.hook_z": z}, 4, 1, seq_len=6)
+		{"blocks.0.attn.hook_z": z}, 4, 1)
 	torch.testing.assert_close(vector, torch.tensor([44., 49., 54.]))
 	assert vector.shape == (model.cfg.d_model,)
 	assert vector.dtype == w_o.dtype
 	assert model.run_count == 0
 
 
-@pytest.mark.parametrize("field,value", [("layer", -1), ("layer", 1), ("head", -1), ("head", 2)])
-def test_rejects_invalid_layer_and_head(field, value):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_readout_batches_preserve_order_probabilities_and_token_cache(monkeypatch, dtype):
 	model = FakeModel()
-	node = {"kind": "attn", "layer": 0, "head": 0, field: value}
-	with pytest.raises(IndexError):
-		_component_vector(model, node, {"blocks.0.attn.hook_z": model.z}, 4, 0, seq_len=6)
-	graph = {"nodes": [dict(node, position=4)]}
-	decode_circuit_components(model, graph, "prompt", {})
-	assert graph["nodes"][0]["component_logit_lens"] == {"available": False}
-	assert model.run_count == 0
+	model.projection = model.projection.to(dtype)
+	vectors = [torch.eye(3, dtype=dtype)[i % 3] for i in range(35)]
+	for i in (15, 16, 34):
+		vectors[i] = torch.full((3,), float("nan"), dtype=dtype)
+	unembed = Mock(wraps=model.unembed)
+	decode_token = Mock(wraps=model.to_single_str_token)
+	monkeypatch.setattr(model, "unembed", unembed)
+	monkeypatch.setattr(model, "to_single_str_token", decode_token)
+	token_cache = {}
+
+	readouts = _isolated_readouts(model, vectors, 5, token_cache)
+
+	assert [call.args[0].shape for call in unembed.call_args_list] == [
+		(16, 3), (16, 3), (3, 3)]
+	assert len(readouts) == len(vectors)
+	for i, (vector, readout) in enumerate(zip(vectors, readouts)):
+		if i in (15, 16, 34):
+			assert readout is None
+			continue
+		probs, ids = (vector @ model.projection).float().softmax(-1).topk(5)
+		assert [item["rank"] for item in readout] == list(range(1, 6))
+		assert [item["token"] for item in readout] == [f"token-{t}" for t in ids.tolist()]
+		assert [item["probability"] for item in readout] == pytest.approx(probs.tolist())
+	assert token_cache == {token_id: f"token-{token_id}" for token_id in token_cache}
+	assert len(decode_token.call_args_list) == len(token_cache)
+	assert {call.args[0] for call in decode_token.call_args_list} == set(token_cache)
 
 
-@pytest.mark.parametrize("position,batch", [(-1, 0), (6, 0), (4, -1), (4, 1)])
-def test_rejects_invalid_token_and_batch_indices(position, batch):
+def test_full_token_strings_and_existing_token_cache_are_preserved(monkeypatch):
 	model = FakeModel()
-	with pytest.raises((IndexError, ValueError)):
-		_component_vector(model, {"kind": "attn", "layer": 0, "head": 0},
-			{"blocks.0.attn.hook_z": model.z}, position, batch, seq_len=6)
+	# Leading spaces, control characters and multi-character tokens must not be sliced.
+	strings = [" leading space", "multiple characters", "\t", "\n", "🧠", "<|endoftext|>"]
+	model.projection = torch.tensor([
+		[6., 5., 4., 3., 2., 1.], [1., 2., 3., 4., 5., 6.], [0.] * 6])
+	decode_token = Mock(side_effect=lambda token_id: strings[token_id])
+	monkeypatch.setattr(model, "to_single_str_token", decode_token)
+	token_cache = {2: strings[2]}
 
+	first = _isolated_readouts(model, [torch.tensor([1., 0., 0.])], 6, token_cache)
+	second = _isolated_readouts(model, [torch.tensor([0., 1., 0.])], 6, token_cache)
 
-@pytest.mark.parametrize("shape", [(6, 3), (2, 3, 4), (1, 3, 3), (2, 4, 3), None])
-def test_initialization_skips_incompatible_projection_without_capture(shape, caplog):
-	_diagnostic.cache_clear()
-	model = FakeModel()
-	model.blocks[0].attn.W_O = None if shape is None else torch.zeros(shape)
-	lens = LiveComponentLogitLens(model, "prompt", {
-		"blocks.0.hook_mlp_out": torch.ones(1, len(PROMPT_TOKENS), 3),
-		"blocks.0.attn.hook_z": model.z,
-	})
-	assert set(lens.activations) == {"blocks.0.hook_mlp_out"}
-	graph = {"nodes": [
-		{"id": "bad-projection", "kind": "attn", "layer": 0, "head": 0, "position": 4},
-		{"kind": "mlp", "layer": 0, "position": 4},
-	]}
-	lens.enrich(graph)
-	assert graph["nodes"][0]["component_logit_lens"] == {"available": False}
-	assert graph["nodes"][1]["component_logit_lens"]["available"]
-	assert "blocks.0.attn.W_O" in caplog.text
-	assert str((model.cfg.n_heads, model.cfg.d_head, model.cfg.d_model)) in caplog.text
-	assert model.run_count == 0
+	assert [item["token"] for item in first[0]] == strings
+	assert [item["token"] for item in second[0]] == list(reversed(strings))
+	assert token_cache == dict(enumerate(strings))
+	assert decode_token.call_count == 5  # The supplied token and repeated IDs are reused.
+	assert {call.args[0] for call in decode_token.call_args_list} == {0, 1, 3, 4, 5}
 
 
 def test_decoder_requires_activation_cache():
@@ -454,7 +416,7 @@ def test_decoder_requires_activation_cache():
 
 
 @pytest.mark.parametrize("cache_kind", ["empty", "result_only", "mlp_only", "attn_only", "complete"])
-def test_decoder_uses_available_entries_without_forwarding(monkeypatch, cache_kind):
+def test_decoder_uses_prepared_entries_without_forwarding(monkeypatch, cache_kind):
 	model = FakeModel()
 	full = {
 		"blocks.0.hook_mlp_out": torch.ones(1, len(PROMPT_TOKENS), 3),
@@ -470,35 +432,37 @@ def test_decoder_uses_available_entries_without_forwarding(monkeypatch, cache_ki
 	forbidden = Mock(side_effect=AssertionError("Decoding must not execute or reset the model"))
 	monkeypatch.setattr(model, "run_with_cache", forbidden)
 	monkeypatch.setattr(model, "reset_hooks", forbidden)
-	graph = {"nodes": [
-		{"kind": "mlp", "layer": 0, "position": 4},
-		{"kind": "attn", "layer": 0, "head": 0, "position": 4},
-	]}
+	# The standalone decoder receives the activations for every requested component;
+	# LiveComponentLogitLens, not the decoder, collects missing entries.
+	components = [
+		("blocks.0.hook_mlp_out", {"kind": "mlp", "layer": 0, "position": 4}),
+		("blocks.0.attn.hook_z", {"kind": "attn", "layer": 0, "head": 0, "position": 4}),
+	]
+	graph = {"nodes": [node for name, node in components if name in cache]}
 	decode_circuit_components(model, graph, "prompt", cache)
-	for node, name in zip(graph["nodes"], full):
-		readout = node["component_logit_lens"]
-		if name in cache:
-			assert readout["available"]
-		else:
-			assert readout == {"available": False}
+	assert all(node["component_logit_lens"]["available"] for node in graph["nodes"])
 	forbidden.assert_not_called()
 	assert model.run_count == 0
 
 
 def test_live_reuses_tokenization_strings_and_owns_only_clean_row(monkeypatch):
 	model = FakeModel()
-	counts = {"tokens": 0, "strings": 0}
+	counts = {"tokens": 0, "strings": 0, "single": 0}
 	original_tokens = model.to_tokens
 	original_strings = model.to_str_tokens
+	original_single = model.to_single_str_token
 	def tokens(*args, **kwargs):
 		counts["tokens"] += 1
 		return original_tokens(*args, **kwargs)
 	def strings(value, **kwargs):
-		if isinstance(value, torch.Tensor) and value.numel() == 1:
-			counts["strings"] += 1
+		counts["strings"] += 1
 		return original_strings(value, **kwargs)
+	def single(token_id):
+		counts["single"] += 1
+		return original_single(token_id)
 	monkeypatch.setattr(model, "to_tokens", tokens)
 	monkeypatch.setattr(model, "to_str_tokens", strings)
+	monkeypatch.setattr(model, "to_single_str_token", single)
 	mlp = torch.zeros(3, 8, 3)
 	mlp[0, :6, 0] = 1
 	mlp[1:, :, 2] = 1  # other prompts must not affect the displayed clean row
@@ -507,43 +471,22 @@ def test_live_reuses_tokenization_strings_and_owns_only_clean_row(monkeypatch):
 		"blocks.0.attn.hook_result": torch.ones(3, 8, 2, 3),
 	})
 	assert set(lens.activations) == {"blocks.0.hook_mlp_out", "blocks.0.attn.hook_z"}
-	assert lens.activations["blocks.0.hook_mlp_out"].shape == (1, 6, 3)
+	assert lens.activations["blocks.0.hook_mlp_out"].shape == (1, 8, 3)
+	retained_z = lens.activations["blocks.0.attn.hook_z"].clone()
+	assert lens.activations["blocks.0.attn.hook_z"].data_ptr() != model.z.data_ptr()
 	mlp.zero_()  # the search may mutate its cache after initialization
+	model.z.fill_(99)
+	torch.testing.assert_close(lens.activations["blocks.0.attn.hook_z"], retained_z)
 	for position in (4, 5, None):
 		graph = {"nodes": [{"kind": "mlp", "layer": 0, "position": position}]}
 		lens.enrich(graph)
 		assert graph["nodes"][0]["component_logit_lens"]["top_tokens"][0]["token"] == "token-0"
-	assert counts == {"tokens": 1, "strings": 5}
+	assert counts == {"tokens": 1, "strings": 1, "single": 5}
 	assert len(lens.readouts) == 2  # None aliases the final BOS-inclusive position
 	assert model.run_count == 0
 
 
-def test_diagnostics_identify_missing_activations_and_unexpected_errors(caplog):
-	_diagnostic.cache_clear()
-	model = FakeModel()
-	node = {"id": "diagnostic-head", "kind": "attn", "layer": 0, "head": 1, "position": 4}
-	graph = {"nodes": [node]}
-	decode_circuit_components(model, graph, "prompt", {})
-	assert "diagnostic-head" in caplog.text
-	assert "activation" in caplog.text.lower()
-	assert "KeyError" in caplog.text
-	assert "blocks.0.attn.hook_z" in caplog.text
-	assert node["component_logit_lens"] == {"available": False}
-	caplog.clear()
-	class BrokenCache:
-		def __getitem__(self, name):
-			raise RuntimeError("broken cache backend")
-	decode_circuit_components(model, graph, "prompt", BrokenCache())
-	assert "RuntimeError" in caplog.text
-	assert "broken cache backend" in caplog.text
-	assert "diagnostic-head" in caplog.text
-	count = len(caplog.records)
-	decode_circuit_components(model, graph, "prompt", BrokenCache())
-	assert len(caplog.records) == count
-	assert node["component_logit_lens"] == {"available": False}
-
-
-def test_failed_readouts_are_cached_without_retry(monkeypatch):
+def test_nonfinite_readouts_are_cached_without_retry(monkeypatch):
 	model = FakeModel()
 	cache = {"blocks.0.hook_mlp_out": torch.ones(1, len(PROMPT_TOKENS), 3),
 		"blocks.0.attn.hook_z": model.z}
@@ -551,7 +494,8 @@ def test_failed_readouts_are_cached_without_retry(monkeypatch):
 	capture = Mock(side_effect=AssertionError("Enrichment must never forward"))
 	monkeypatch.setattr(model, "run_with_cache", capture)
 	original_unembed = model.unembed
-	broken_unembed = Mock(side_effect=RuntimeError("unembedding failed"))
+	broken_unembed = Mock(side_effect=lambda vectors: torch.full(
+		(vectors.shape[0], model.projection.shape[-1]), float("nan")))
 	monkeypatch.setattr(model, "unembed", broken_unembed)
 	graph = {"nodes": [{"kind": "attn", "layer": 0, "head": 0, "position": 4}]}
 	lens.enrich(graph)
@@ -570,35 +514,16 @@ def test_failed_readouts_are_cached_without_retry(monkeypatch):
 	assert completed["nodes"][0]["component_logit_lens"] is readout
 
 
-def test_missing_z_hook_is_unavailable_without_changing_config(caplog):
-	model = FakeModel()
-	model.cfg.use_attn_result = True
-	model.hook_dict = {"blocks.0.hook_mlp_out": object()}
-	lens = LiveComponentLogitLens(model, "prompt", {"blocks.0.hook_mlp_out": torch.ones(1, 6, 3)})
-	graph = {"nodes": [{"kind": "attn", "layer": 0, "head": 1, "position": 4}]}
-	lens.enrich(graph)
-	assert graph["nodes"][0]["component_logit_lens"] == {"available": False}
-	assert "blocks.0.attn.hook_z is not registered" in caplog.text
-	assert model.cfg.use_attn_result is True
-	assert model.run_count == 0
-
-
-def test_decoding_failure_logs_component_and_keeps_graph_usable(monkeypatch, caplog):
-	_diagnostic.cache_clear()
+def test_decoding_errors_propagate_without_changing_edges(monkeypatch):
 	model = FakeModel()
 	def broken_unembed(vectors):
 		raise RuntimeError("unembedding failed")
 	monkeypatch.setattr(model, "unembed", broken_unembed)
 	node = {"id": "failed-readout", "kind": "attn", "layer": 0, "head": 0, "position": 4}
 	graph = {"nodes": [node], "edges": [{"source": "a", "target": "b"}]}
-	assert decode_circuit_components(model, graph, "prompt", {"blocks.0.attn.hook_z": model.z}) is graph
-	assert node["component_logit_lens"] == {"available": False}
+	with pytest.raises(RuntimeError, match="unembedding failed"):
+		decode_circuit_components(model, graph, "prompt", {"blocks.0.attn.hook_z": model.z})
 	assert graph["edges"] == [{"source": "a", "target": "b"}]
-	assert len(caplog.records) == 1
-	assert "failed-readout" in caplog.text
-	assert "decod" in caplog.text.lower()
-	assert "RuntimeError" in caplog.text
-	assert "unembedding failed" in caplog.text
 
 
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), -float("inf")])
@@ -654,7 +579,7 @@ def test_transformer_lens_projection_and_scoped_hook_safety(monkeypatch, kv_head
 	torch.testing.assert_close(expected.sum(2) + model.blocks[0].attn.b_O, cache["blocks.0.hook_attn_out"])
 	for head in range(2):
 		node = {"kind": "attn", "layer": 0, "head": head}
-		actual = _component_vector(model, node, cache, 2, 0, seq_len=3)
+		actual = _component_vector(model, node, cache, 2, 0)
 		torch.testing.assert_close(actual, expected[0, 2, head])
 	# Decode the prepared cache inside an outer search-like hook context.
 	# Neither a direct forward nor run_with_cache may execute during decoding.
@@ -662,6 +587,9 @@ def test_transformer_lens_projection_and_scoped_hook_safety(monkeypatch, kv_head
 	monkeypatch.setattr(model, "forward", forbidden)
 	monkeypatch.setattr(model, "run_with_cache", forbidden)
 	calls = []
+	# This real transformer has no tokenizer; supply only the display-string API.
+	monkeypatch.setattr(model, "to_single_str_token", lambda token_id: f"token-{token_id}")
+	probs, ids = model.unembed(model.ln_final(expected[0, 2, 1])).float().softmax(-1).topk(5)
 	hook = model.hook_dict["blocks.0.attn.hook_z"]
 	with model.hooks(fwd_hooks=[("blocks.0.attn.hook_z", lambda value, hook: calls.append(value.shape))]):
 		hook.ctx["search-owned"] = True
@@ -672,6 +600,10 @@ def test_transformer_lens_projection_and_scoped_hook_safety(monkeypatch, kv_head
 		assert len(hook.fwd_hooks) == 1
 		assert hook.ctx["search-owned"] is True
 		assert graph["nodes"][0]["component_logit_lens"]["available"]
+		readout = graph["nodes"][0]["component_logit_lens"]
+		assert [item["token"] for item in readout["top_tokens"]] == [
+			f"token-{token_id}" for token_id in ids.tolist()]
+		assert [item["probability"] for item in readout["top_tokens"]] == pytest.approx(probs.tolist())
 	assert not hook.fwd_hooks
 	assert model.cfg.use_attn_result is False
 
@@ -683,6 +615,7 @@ def _make_readout_contract():
 	model = SimpleNamespace(cfg=SimpleNamespace(n_layers=1, n_heads=1, d_head=2, d_model=2))
 	model.to_tokens = Mock(return_value=torch.tensor([[0, 1, 2]]))
 	model.to_str_tokens = lambda ids, **kwargs: [f" token{int(i)}" for i in ids]
+	model.to_single_str_token = lambda token_id: f" token{token_id}"
 	model.blocks = [SimpleNamespace(attn=SimpleNamespace(W_O=torch.eye(2).unsqueeze(0), b_O=torch.tensor([999., 999.])))]
 	model.ln_final = Mock(side_effect=lambda vector: vector / 2)
 	weights = torch.tensor([[1., 2., -1., 0., 3., -2.], [0., -1., 2., 3., -2., 1.]])

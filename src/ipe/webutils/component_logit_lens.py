@@ -1,21 +1,18 @@
 """Component Logit Lens for clean-prompt circuit visualization.
 
-MLP outputs are obtained from hook_mlp_out, while attention head outputs
-are reconstructed from hook_z using W_O[head], without the shared b_O bias.
-These residual-space vectors are decoded through the final layer
-normalization, unembedding and softmax to obtain the top-k tokens.
+Decode MLP outputs and individual attention heads through final layer
+normalization, unembedding and softmax.
 
-The resulting readouts represent isolated component outputs, rather than
-the model's final predictions or patching contribution scores.
+Attention head outputs are reconstructed using hook_z and W_O[head],
+without the shared output bias.
 
-During circuit discovery, clean activations and previously computed
-readouts are reused to avoid unnecessary computations.
+Readouts represent isolated component outputs, not patching
+contributions or final model predictions. Clean activations and
+readouts are cached across circuit updates.
 """
 
 from __future__ import annotations
 
-import logging
-from functools import lru_cache
 from typing import TYPE_CHECKING, cast, Any
 
 import torch
@@ -23,112 +20,52 @@ import torch
 if TYPE_CHECKING:
 	from transformer_lens import ActivationCache, HookedTransformer
 
-logger = logging.getLogger(__name__)
-
-
-@lru_cache(maxsize=256)
-def _diagnostic(message: str) -> None:
-	"""Log a warning message, avoiding repeated messages.
-
-    Args:
-        message (str):
-            The diagnostic text to log with the 'Component Logit Lens' prefix.
-    """
-	logger.warning("Component Logit Lens: %s", message)
-
-
-def _decode_token(model: HookedTransformer, token_id: int) -> str:
-	"""Convert a vocabulary token ID into a readable string.
-
-    Args:
-        model (HookedTransformer):
-            The transformer model.
-        token_id (int):
-            The vocabulary token ID to convert to a string.
-
-    Returns:
-        str:
-            The decoded token string, or the token ID as a string
-            if the model has no tokenizer.
-    """
-	if hasattr(model, "tokenizer") and model.tokenizer is None:
-		return str(token_id)
-	tokens = cast(list[str], model.to_str_tokens(torch.tensor([token_id]), prepend_bos=False))
-	return tokens[0]
-
 def _component_vector(
-    model: HookedTransformer,
-    node: dict[str, Any],
-    cache: dict[str, torch.Tensor] | ActivationCache | None,
-    position: int,
-    batch_index: int,
-    *,
-    seq_len: int | None = None,
+	model: HookedTransformer,
+	node: dict[str, Any],
+	cache: dict[str, torch.Tensor] | ActivationCache,
+	position: int,
+	batch_index: int,
 ) -> torch.Tensor:
-    """Extract an MLP output or reconstruct the attention head output
-    in the residual space.
+	"""Extract an MLP output or reconstruct the attention head output
+	in the residual space.
 
-    Args:
-        model (HookedTransformer):
-            The transformer model.
-        node (dict):
-            The component to inspect, identified by its kind and layer
-            and by its head index for attention components.
-        cache (dict or ActivationCache or None):
-            The cache containing the clean prompt activations.
-        position (int):
-            The token position to extract, including BOS.
-        batch_index (int):
-            The batch index containing the clean prompt.
-        seq_len (int, optional):
-            The clean prompt length, including BOS. Defaults to None.
+	Args:
+		model (HookedTransformer):
+			The transformer model.
+		node (dict):
+			The component to inspect, identified by its kind and layer
+			and by its head index for attention components.
+		cache (dict or ActivationCache):
+			The cache containing the clean prompt activations.
+		position (int):
+			The token position to extract, including BOS.
+		batch_index (int):
+			The batch index containing the clean prompt.
 
-    Returns:
-        torch.Tensor:
-            The component output vector in residual space, with
-            shape (d_model,).
+	Returns:
+		torch.Tensor:
+			The component output vector in residual space, with
+			shape (d_model,).
+	"""
+	layer = int(node["layer"])
 
-    Raises:
-        IndexError:
-            If a layer, head, or token position is outside the valid range.
-        ValueError:
-            If the component kind is not supported.
-        KeyError:
-            If required component information or activations are missing.
-    """
-    layer = int(node["layer"])
-    kind = node["kind"]
+	# Extract the MLP output.
+	if node["kind"] == "mlp":
+		name = f"blocks.{layer}.hook_mlp_out"
+		value = cache[name]
+		return value[batch_index, position] # shape (d_model,)
 
-    if not 0 <= layer < model.cfg.n_layers:
-        raise IndexError(f"Invalid layer: {layer}")
+	# Extract the attention head output.
+	head = int(node["head"])
+	name = f"blocks.{layer}.attn.hook_z"
+	value = cache[name]
 
-    if position < 0 or batch_index < 0 or (seq_len is not None and position >= seq_len):
-        raise IndexError("Invalid batch or token position")
+	# Reconstruct the attention head output in residual space.
+	z = value[batch_index, position, head] # shape (d_head,)
+	w_o = model.blocks[layer].attn.W_O[head] # shape (d_head, d_model)
 
-    if kind == "mlp":
-        name = f"blocks.{layer}.hook_mlp_out"
-
-    elif kind == "attn":
-        head = int(node["head"])
-        name = f"blocks.{layer}.attn.hook_z"
-
-        if not 0 <= head < model.cfg.n_heads:
-            raise IndexError(f"Invalid attention head: {head}")
-
-    else:
-        raise ValueError(f"Unsupported node kind: {kind}")
-
-    if cache is None:
-        raise KeyError(f"Missing activation cache for {name}")
-    value = cache[name]
-
-    if kind == "mlp":
-        return value[batch_index, position]
-
-    z = value[batch_index, position, head]
-    w_o = model.blocks[layer].attn.W_O[head]
-
-    return z.to(w_o) @ w_o
+	return z.to(w_o) @ w_o # shape (d_model,)
 
 
 def _isolated_readouts(
@@ -138,53 +75,58 @@ def _isolated_readouts(
 	token_cache: dict[int, str],
 ) -> list[list[dict] | None]:
 	"""Decode isolated component vectors into top-k vocabulary tokens.
+	Apply final layer normalization, unembedding and softmax in batches.
 
-    Args:
-        model (HookedTransformer):
-            The transformer model.
-        vectors (list[torch.Tensor]):
-            The component vectors in residual space, each of shape (d_model,).
-        top_k (int):
-            The number of highest-probability tokens to return per vector,
-            limited to the vocabulary size.
-        token_cache (dict[int, str]):
-            A cache storing previously decoded token IDs and their strings,
-            to avoid repeated conversions.
+	Args:
+		model (HookedTransformer):
+			The transformer model.
+		vectors (list[torch.Tensor]):
+			The component vectors in residual space, each of shape (d_model,).
+		top_k (int):
+			Number of tokens to return per component.
+			Must be positive and not exceed the vocabulary size.
+		token_cache (dict[int, str]):
+			A cache storing previously decoded token IDs and their strings,
+			to avoid repeated conversions.
 
-    Returns:
-        list[list[dict] | None]:
-            For each vector, a list of dictionaries containing the token
-            rank, decoded string and probability, ordered by decreasing
-            probability. Returns None for a vector if non-finite values
-            are encountered.
-
-    Raises:
-        ValueError:
-            If top_k is not positive.
-    """
-	if top_k < 1:
-		raise ValueError("top_k must be positive")
+	Returns:
+		list[list[dict] | None]:
+			For each vector, a list of dictionaries containing the token
+			rank, decoded string and probability, ordered by decreasing
+			probability. Returns None for a vector if non-finite values
+			are encountered.
+	"""
 	readouts = []
+
+	# Process vectors in batches to limit memory usage.
 	for batch in torch.stack(vectors).split(16):
-		normalized = model.ln_final(batch)
-		logits = model.unembed(normalized)
-		probabilities = torch.softmax(logits.float(), dim=-1)
-		top_probs, top_ids = probabilities.topk(min(top_k, probabilities.shape[-1]), dim=-1)
+
+		# Apply final layer normalization, unembedding and softmax.
+		normalized = model.ln_final(batch) # shape (batch, d_model)
+		logits = model.unembed(normalized) # shape (batch, vocab_size)
+		probabilities = torch.softmax(logits.float(), dim=-1) # shape (batch, vocab_size)
+		
+		# Get the top-k tokens and their probabilities, checking for finite values.
+		top_probs, top_ids = probabilities.topk(top_k, dim=-1)
 		finite = (
 			torch.isfinite(logits).all(dim=-1)
 			& torch.isfinite(probabilities).all(dim=-1)
 		).tolist()
 
 		for ids, probs, valid in zip(top_ids.tolist(), top_probs.tolist(), finite):
+			
 			if not valid:
 				readouts.append(None)
 				continue
+			
 			for token_id in ids:
 				if token_id not in token_cache:
-					token_cache[token_id] = _decode_token(model, token_id)
+					# Decode the token ID into a string and store it in the cache.
+					token_cache[token_id] = model.to_single_str_token(token_id)
 
 			component_tokens = []
 
+			# Store each token with its rank, decoded string and probability.
 			for rank, (token_id, probability) in enumerate(zip(ids, probs), start=1):
 				component_tokens.append({
 					"rank": rank,
@@ -198,122 +140,104 @@ def _isolated_readouts(
 
 @torch.no_grad()
 def decode_circuit_components(
-    model: HookedTransformer,
-    graph: dict,
-    clean_prompt: str,
-    activation_cache: dict[str, torch.Tensor] | ActivationCache,
-    *,
-    top_k: int = 5,
-    _prompt: tuple[torch.Tensor, list[str]] | None = None,
-    _token_cache: dict[int, str] | None = None,
+	model: HookedTransformer,
+	graph: dict,
+	clean_prompt: str,
+	activation_cache: dict[str, torch.Tensor] | ActivationCache,
+	*,
+	top_k: int = 5,
+	_prompt: tuple[torch.Tensor, list[str]] | None = None,
+	_token_cache: dict[int, str] | None = None,
 ) -> dict:
-    """Decode prepared clean activations for components in a circuit graph.
-	
-	For each MLP or attention component, extract its residual-space
-	output from the supplied cache and compute the top-k vocabulary
-	tokens and their softmax probabilities.
-	
+	"""Decode prepared clean activations for components in a circuit graph.
 	The readouts represent isolated component outputs, independently
 	of patching contribution scores and final model predictions.
 	
-    Args:
-        model (HookedTransformer):
-            The transformer model.
-        graph (dict):
-            The circuit graph containing the components to decode.
-            Each component requires a kind and layer, as well as a head
-            index for attention components. If no position is specified,
-            the last clean-prompt token is used.
-        clean_prompt (str):
-            The clean prompt used to obtain component activations.
-        activation_cache (dict or ActivationCache):
-            Prepared clean-prompt activations, with BOS-inclusive positions.
-        top_k (int, optional):
-            The number of highest-probability tokens to return per vector,
-            limited to the vocabulary size. Defaults to 5.
-        _prompt (tuple[torch.Tensor, list[str]], optional):
-            Previously computed token IDs and strings, used to avoid
-            repeated tokenization. Defaults to None.
-        _token_cache (dict[int, str], optional):
-            Previously decoded token strings, reused to avoid repeated
-            conversions. Defaults to None.
+	Args:
+		model (HookedTransformer):
+			The transformer model.
+		graph (dict):
+			The circuit graph containing the components to decode.
+			Each component requires a kind and layer, as well as a head
+			index for attention components. If no position is specified,
+			the last clean-prompt token is used.
+		clean_prompt (str):
+			The clean prompt used to obtain component activations.
+		activation_cache (dict or ActivationCache):
+			Prepared clean-prompt activations, with BOS-inclusive positions.
+		top_k (int, optional):
+			Number of tokens to return per component.
+			Must be positive and not exceed the vocabulary size. Defaults to 5.
+		_prompt (tuple[torch.Tensor, list[str]], optional):
+			Previously computed token IDs and strings, used to avoid
+			repeated tokenization. Defaults to None.
+		_token_cache (dict[int, str], optional):
+			Previously decoded token strings, reused to avoid repeated
+			conversions. Defaults to None.
 
-    Returns:
-        dict:
-            The same graph, updated with a 'component_logit_lens' field
-            for each MLP and attention node. Available readouts contain
-            the selected position, its token, and the top-k tokens with
-            their ranks and probabilities. Unavailable readouts are
-            marked with 'available': False.
-    """
+	Returns:
+		dict:
+			The same graph, updated with a 'component_logit_lens' field
+			for each MLP and attention node. Available readouts contain
+			the selected position, its token, and the top-k tokens with
+			their ranks and probabilities. Unavailable readouts are
+			marked with 'available': False.
+	"""
+	nodes = [
+		node for node in graph.get("nodes", [])
+		if node.get("kind") in ("mlp", "attn")
+	]
 
-    nodes = [
-        node for node in graph.get("nodes", [])
-        if node.get("kind") in ("mlp", "attn")
-    ]
+	if not nodes:
+		return graph
 
-    if not nodes:
-        return graph
+	# Prepare or reuse the clean prompt tokenization.
+	if _prompt is None:
+		tokens = model.to_tokens(clean_prompt, prepend_bos=True)
+		strings = cast(
+			list[str],
+			model.to_str_tokens(tokens[0], prepend_bos=False)
+		)
+	else:
+		strings = _prompt[1]
 
-    if _prompt is None:
-        tokens = model.to_tokens(clean_prompt, prepend_bos=True)
-        strings = cast(
-            list[str],
-            model.to_str_tokens(tokens[0], prepend_bos=False)
-        )
-    else:
-        strings = _prompt[1]
+	# Determine node positions, defaulting to the last prompt token.
+	positions = [
+		len(strings) - 1 if node.get("position") is None
+		else int(node["position"])
+		for node in nodes
+	]
 
-    positions = [
-        len(strings) - 1 if node.get("position") is None
-        else int(node["position"])
-        for node in nodes
-    ]
+	available: list[tuple[int, torch.Tensor]] = []
 
-    available: list[tuple[int, torch.Tensor]] = []
-    for i, node in enumerate(nodes):
-        node["component_logit_lens"] = {"available": False}
-        try:
-            vector = _component_vector(
-                model, node, activation_cache, positions[i], 0,
-                seq_len=len(strings)
-            )
-        except Exception as exc:
-            _diagnostic(
-                f"Component {node.get('id', i)}: activation extraction: "
-                f"{type(exc).__name__}: {exc}"
-            )
-        else:
-            available.append((i, vector))
+	# Extract component vectors.
+	for i, node in enumerate(nodes):
+		node["component_logit_lens"] = {"available": False}
+		vector = _component_vector(
+			model, node, activation_cache, positions[i], 0,
+		)
+		available.append((i, vector))
 
-    if not available:
-        return graph
+	# Compute the isolated readouts for the available component vectors.
+	readouts = _isolated_readouts(
+		model,[vector for _, vector in available],top_k,
+		{} if _token_cache is None else _token_cache,
+	)
+	
+	for (i, _), top_tokens in zip(available, readouts):
+		if top_tokens is None:
+			continue
 
-    try:
-        readouts = _isolated_readouts(
-            model,
-            [vector for _, vector in available],
-            top_k,
-            {} if _token_cache is None else _token_cache,
-        )
-    except Exception as exc:
-        component_ids = [nodes[i].get("id", i) for i, _ in available]
-        _diagnostic(f"Component decoding {component_ids}: {type(exc).__name__}: {exc}")
-        return graph
+		# Update the node with the decoded readouts.
+		nodes[i]["component_logit_lens"] = {
+			"available": True,
+			"convention": "isolated_component_softmax",
+			"position": positions[i],
+			"position_token": strings[positions[i]],
+			"top_tokens": top_tokens,
+		}
 
-    for (i, _), top_tokens in zip(available, readouts):
-        if top_tokens is None:
-            continue
-
-        nodes[i]["component_logit_lens"] = {
-            "available": True,
-            "convention": "isolated_component_softmax",
-            "position": positions[i],
-            "position_token": strings[positions[i]],
-            "top_tokens": top_tokens,
-        }
-
-    return graph
+	return graph
 
 
 class LiveComponentLogitLens:
@@ -332,17 +256,17 @@ class LiveComponentLogitLens:
 		Reuse the supplied cache when available, collecting missing
 		activations with at most one additional forward pass.
 
-        Args:
-            model (HookedTransformer):
-                The transformer model.
-            clean_prompt (str):
-                The clean prompt used to obtain component activations.
-            activation_cache (dict or ActivationCache, optional):
-                Previously computed clean-prompt activations. Defaults to None.
-            top_k (int, optional):
-                The number of highest-probability tokens to return per
-                component, limited to the vocabulary size. Defaults to 5.
-        """
+		Args:
+			model (HookedTransformer):
+				The transformer model.
+			clean_prompt (str):
+				The clean prompt used to obtain component activations.
+			activation_cache (dict or ActivationCache, optional):
+				Previously computed clean-prompt activations. Defaults to None.
+			top_k (int, optional):
+				The number of highest-probability tokens to return per
+				component, limited to the vocabulary size. Defaults to 5.
+		"""
 		self.model = model
 		self.clean_prompt = clean_prompt
 		self.top_k = top_k
@@ -352,78 +276,54 @@ class LiveComponentLogitLens:
 		self.activations: dict[str, torch.Tensor] = {}
 		self.readouts: dict[tuple, dict] = {}
 		self.token_cache: dict[int, str] = {}
-		seq_len = len(strings)
+		
+		names = set()
 
-		missing: dict[str, tuple[int, ...]] = {}
-		hooks = getattr(model, "hook_dict", None)
-
+		# Extract the names of the required activation hooks..
 		for layer in range(model.cfg.n_layers):
-			for suffix, shape in (
-				("hook_mlp_out", (model.cfg.d_model,)),
-				("attn.hook_z", (model.cfg.n_heads, model.cfg.d_head)),
-			):
+			for suffix in ("hook_mlp_out", "attn.hook_z"):
 				name = f"blocks.{layer}.{suffix}"
-				if hooks is not None and name not in hooks:
-					_diagnostic(f"{name} is not registered on the model")
-					continue
-				if suffix == "attn.hook_z":
-					w_o = getattr(model.blocks[layer].attn, "W_O", None)
-					if not isinstance(w_o, torch.Tensor) or w_o.shape != (*shape, model.cfg.d_model):
-						_diagnostic(
-							f"blocks.{layer}.attn.W_O must have shape {(*shape, model.cfg.d_model)}, "
-							f"got {getattr(w_o, 'shape', None)}"
-						)
-						continue
-				missing[name] = shape
+				names.add(name)
 
-		cache = activation_cache
-		for collect_missing in (False, True):
-			if not missing:
-				break
-			if collect_missing:
-				names = set(missing)
-				try:
-					_, cache = model.run_with_cache(tokens, names_filter=lambda name: name in names)
-				except Exception as exc:
-					_diagnostic(f"preparation capture: {type(exc).__name__}: {exc}")
-					break
-			for name, shape in list(missing.items()):
-				try:
-					value = cache[name] if cache is not None else None
-				except KeyError:
-					continue
-				except Exception as exc:
-					_diagnostic(f"preparation {name}: {type(exc).__name__}: {exc}")
-					continue
-				if (
-					isinstance(value, torch.Tensor)
-					and value.ndim == len(shape) + 2
-					and value.shape[2:] == shape
-					and value.shape[0] > 0
-					and value.shape[1] >= seq_len
-				):
-					self.activations[name] = value[:1, :seq_len].detach().clone()
-					del missing[name]
+		if activation_cache is not None:
+			for name in names:
+				# Reuse cached activations when available.
+				if name in activation_cache:
+					# Store an independent copy of the first batch element.
+					self.activations[name] = (
+						activation_cache[name][:1].detach().clone() # shape (1, seq_len, d_model)
+					)
+
+		missing = names - self.activations.keys()
+
+		# Run a forward pass to collect missing activations if needed.
+		if missing:
+			_, cache = model.run_with_cache(
+				tokens,
+				names_filter=lambda name: name in missing
+			)
+
+			for name in missing:
+				self.activations[name] = (
+					cache[name][:1].detach().clone() # shape (1, seq_len, d_model)
+				)
 
 	def enrich(self, graph: dict) -> dict:
 		"""Update the circuit graph with Component Logit Lens readouts,
-        reusing cached results or decoding new components when needed.
+		reusing cached results or decoding new components when needed.
 
-        Args:
-            graph (dict):
-                The circuit graph containing the components to decode.
+		Args:
+			graph (dict):
+				The circuit graph containing the components to decode.
 
-        Returns:
-            dict:
-                The same graph, updated with a 'component_logit_lens'
-                field for each MLP and attention node.
-
-        Notes:
-            During live updates, only stored activations are used.
-            Final enrichment should run after search and patching hooks
-            have been removed.
-        """
+		Returns:
+			dict:
+				The same graph, updated with a 'component_logit_lens'
+				field for each MLP and attention node.
+		"""
 		occurrences: dict[tuple, list[dict]] = {}
+		
+		# Group occurrences of the same component at the same position.
 		for node in graph.get("nodes", []):
 			if node.get("kind") not in ("mlp", "attn"):
 				continue
@@ -431,6 +331,7 @@ class LiveComponentLogitLens:
 			key = (node["kind"], node["layer"], node.get("head"), position)
 			occurrences.setdefault(key, []).append(node)
 
+		# Select one representative per component with no cached readout.
 		pending = {
 			key: nodes[0] for key, nodes in occurrences.items()
 			if key not in self.readouts
@@ -442,7 +343,10 @@ class LiveComponentLogitLens:
 				self.activations, top_k=self.top_k,
 				_prompt=self.prompt, _token_cache=self.token_cache,
 			)
+			# Cache the newly computed readouts.
 			self.readouts.update((key, node["component_logit_lens"]) for key, node in pending.items())
+		
+		# Update all nodes with their corresponding readouts.
 		for key, nodes in occurrences.items():
 			for node in nodes:
 				node["component_logit_lens"] = self.readouts[key]
