@@ -28,14 +28,14 @@ const ComponentDecoding = (() => {
 		return { maximum: domain, ticks };
 	}
 
-	function chartGeometry(width, tokens) {
+	function chartGeometry(width, tokens, scaleTokens = tokens) {
 		const left = Math.min(120, Math.max(52, width * 0.35));
-		const scale = probabilityScale(Math.max(...tokens.map((item) => item.probability)));
+		const scale = probabilityScale(Math.max(...scaleTokens.map((item) => item.probability)));
 		let plotWidth = Math.max(1, width - left - 8);
 		
-		for (let pass = 0; pass <= tokens.length; pass++) {
+		for (let pass = 0; pass <= scaleTokens.length; pass++) {
 			let next = plotWidth;
-			for (const item of tokens) {
+			for (const item of scaleTokens) {
 				const fraction = item.probability / scale.maximum;
 				const barWidth = fraction * plotWidth;
 				const valueWidth = formatProbability(item.probability).length * LABEL_CHAR_WIDTH;
@@ -68,9 +68,9 @@ const ComponentDecoding = (() => {
 	}
 
 	// Reusable histogram: only token/probability pairs, no component or model metadata.
-	function renderHistogram(plot, axis, tokens) {
+	function renderHistogram(plot, axis, tokens, scaleTokens = tokens) {
 		const width = plot.clientWidth || 300;
-		const { left, plotWidth, scale, rowHeight, top, height } = chartGeometry(width, tokens);
+		const { left, plotWidth, scale, rowHeight, top, height } = chartGeometry(width, tokens, scaleTokens);
 		plot.replaceChildren();
 		axis.replaceChildren();
 		const svg = (tag, attrs, parent, text) => {
@@ -128,7 +128,7 @@ const ComponentDecoding = (() => {
 		}
 	}
 
-	function readoutFor(component, node, meta = {}) {
+	function readoutFor(component, node, meta = {}, source = "clean") {
 		const unavailable = (message) => ({ available: false, message });
 		if (!["attn", "mlp"].includes(component?.kind)) {
 			return unavailable("Decoding is currently available for individual attention heads and MLP outputs only.");
@@ -141,19 +141,19 @@ const ComponentDecoding = (() => {
 			|| (component.kind === "attn" && (!Number.isInteger(component.head) || component.head < 0))) {
 			return unavailable("Matching component metadata is unavailable in this result.");
 		}
-		const tokens = meta?.tokens;
+		const tokens = source === "counterfactual" ? meta?.cf_tokens : meta?.tokens;
 		if (!Array.isArray(tokens) || !tokens.length
 			|| (component.position !== null && (!Number.isInteger(component.position) || component.position < 0))) {
-			return unavailable("A valid clean-prompt token position is required for decoding.");
+			return unavailable(`A valid ${source}-prompt token position is required for decoding.`);
 		}
 		
 		const fallback = component.position === null;
 		const position = fallback ? tokens.length - 1 : component.position;
-		const lens = node.component_logit_lens;
+		const lens = source === "counterfactual" ? node.component_logit_lens_counterfactual : node.component_logit_lens;
 		if (lens?.available !== true) return unavailable("No cached component decoding is available in this result.");
 		if (lens.convention !== "isolated_component_softmax" || lens.position !== position
 			|| typeof tokens[position] !== "string" || lens.position_token !== tokens[position]) {
-			return unavailable("The cached decoding does not match this component's clean-prompt position.");
+			return unavailable(`The cached decoding does not match this component's ${source}-prompt position.`);
 		}
 		const top = lens.top_tokens;
 		if (!Array.isArray(top) || !top.length || top.some((item) => !item || typeof item.token !== "string"
@@ -165,7 +165,7 @@ const ComponentDecoding = (() => {
 			topTokens: [...top].sort((a, b) => b.probability - a.probability).slice(0, 9) };
 	}
 
-	function render(container, { component = null, node = null, meta = {}, name } = {}) {
+	function render(container, { component = null, node = null, meta = {}, name, source = "clean" } = {}) {
 		observers.get(container)?.disconnect();
 		observers.delete(container);
 		container.replaceChildren();
@@ -181,14 +181,14 @@ const ComponentDecoding = (() => {
 			return;
 		}
 		append("p", "component-decoding-name", name(component));
-		const readout = readoutFor(component, node, meta);
+		const readout = readoutFor(component, node, meta, source);
 		if (!readout.available) {
 			append("p", "component-decoding-empty", readout.message);
 			return;
 		}
 		const coordinate = component.kind === "attn" ? "Query/output position" : "Token position";
 		append("p", "component-decoding-position", `${coordinate}: ${readout.position} (${JSON.stringify(visibleToken(readout.positionToken))})`);
-		if (readout.fallback) append("p", "component-decoding-note", "All-position component: using the last clean-prompt token (existing logit-lens fallback).");
+		if (readout.fallback) append("p", "component-decoding-note", `All-position component: using the last ${source}-prompt token (existing logit-lens fallback).`);
 		append("p", "component-decoding-scale", `Top ${readout.topTokens.length} tokens · full-vocabulary softmax`);
 		const chart = append("div", "component-decoding-chart");
 		const plot = append("div", "component-decoding-plot", undefined, chart);
@@ -200,12 +200,15 @@ const ComponentDecoding = (() => {
 		axis.setAttribute("role", "img");
 		axis.setAttribute("aria-label", "Probability axis, starting at zero");
 		chart.appendChild(axis);
+		// Fix both the probability domain and value-label margins across sources.
+		const other = readoutFor(component, node, meta, source === "clean" ? "counterfactual" : "clean");
+		const scaleTokens = other.available ? [...readout.topTokens, ...other.topTokens] : readout.topTokens;
 		let drawnWidth;
 		const draw = () => {
 			const width = plot.clientWidth || 300;
 			if (width === drawnWidth) return;
 			drawnWidth = width;
-			renderHistogram(plot, axis, readout.topTokens);
+			renderHistogram(plot, axis, readout.topTokens, scaleTokens);
 		};
 		append("p", "component-decoding-disclaimer", "Exploratory component projection, not the full model's next-token probabilities or the selected path's causal contribution.");
 		draw();

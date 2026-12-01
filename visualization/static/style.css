@@ -353,8 +353,17 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .path-component-token { fill: var(--ink-muted); font-weight: 400; }
 .path-token-context { margin: 0 0 6px; color: var(--ink-2); font-size: 10px; }
 #component-decoding { border-top: 1px solid var(--grid-hair); padding-top: 8px; }
-.component-decoding-header { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.component-decoding-header { display: flex; flex: none; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
 .component-decoding-header #component-decoding-heading { margin: 0; }
+.component-decoding-actions { display: flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
+#component-decoding-source { display: inline-flex; flex: none; gap: 10px; padding: 0; border: none; border-radius: 0; background: transparent; overflow: visible; }
+#component-decoding-source button { flex: none; border: none; border-bottom: 1px solid transparent; border-radius: 0; background: transparent; color: var(--ink-2);
+	font-size: 11px; font-weight: 500; line-height: 1.4; padding: 2px 0; white-space: nowrap; }
+/* Reserve the heavier label's width so changing source never shifts the tabs. */
+#component-decoding-source button::before { content: attr(data-value); display: block; height: 0; visibility: hidden; font-weight: 600; text-transform: capitalize; }
+#component-decoding-source button.on { border-bottom-color: var(--accent); background: transparent; color: var(--accent); font-weight: 600; }
+#component-decoding-source button:not(.on):hover { color: var(--ink-1); }
+#component-decoding-source button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 #component-decoding-info-wrap #component-decoding-info-popover { bottom: calc(100% + 8px); right: 0;
 	max-height: min(240px, 60vh); }
 #component-decoding-info-wrap #component-decoding-info-popover[data-side="below"] { bottom: auto; top: calc(100% + 8px); }

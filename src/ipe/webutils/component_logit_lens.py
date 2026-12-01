@@ -1,4 +1,4 @@
-"""Component Logit Lens for clean-prompt circuit visualization.
+"""Component Logit Lens for original-prompt circuit visualization.
 
 Decode MLP outputs and individual attention heads through final layer
 normalization, unembedding and softmax.
@@ -7,18 +7,25 @@ Attention head outputs are reconstructed using hook_z and W_O[head],
 without the shared output bias.
 
 Readouts represent isolated component outputs, not patching
-contributions or final model predictions. Clean activations and
+contributions or final model predictions. Original activations and
 readouts are cached across circuit updates.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast, Any
+from typing import TYPE_CHECKING, cast, Any, Literal
 
 import torch
 
 if TYPE_CHECKING:
 	from transformer_lens import ActivationCache, HookedTransformer
+
+ActivationSource = Literal["clean", "counterfactual"]
+READOUT_FIELDS = {
+	"clean": "component_logit_lens",
+	"counterfactual": "component_logit_lens_counterfactual",
+}
+
 
 def _component_vector(
 	model: HookedTransformer,
@@ -37,11 +44,11 @@ def _component_vector(
 			The component to inspect, identified by its kind and layer
 			and by its head index for attention components.
 		cache (dict or ActivationCache):
-			The cache containing the clean prompt activations.
+			The cache containing the original prompt activations.
 		position (int):
 			The token position to extract, including BOS.
 		batch_index (int):
-			The batch index containing the clean prompt.
+			The batch index containing the prompt.
 
 	Returns:
 		torch.Tensor:
@@ -142,14 +149,15 @@ def _isolated_readouts(
 def decode_circuit_components(
 	model: HookedTransformer,
 	graph: dict,
-	clean_prompt: str,
+	original_prompt: str,
 	activation_cache: dict[str, torch.Tensor] | ActivationCache,
 	*,
 	top_k: int = 5,
+	source: ActivationSource = "clean",
 	_prompt: tuple[torch.Tensor, list[str]] | None = None,
 	_token_cache: dict[int, str] | None = None,
 ) -> dict:
-	"""Decode prepared clean activations for components in a circuit graph.
+	"""Decode prepared original activations for components in a circuit graph.
 	The readouts represent isolated component outputs, independently
 	of patching contribution scores and final model predictions.
 	
@@ -160,14 +168,18 @@ def decode_circuit_components(
 			The circuit graph containing the components to decode.
 			Each component requires a kind and layer, as well as a head
 			index for attention components. If no position is specified,
-			the last clean-prompt token is used.
-		clean_prompt (str):
-			The clean prompt used to obtain component activations.
+			the last token of the selected prompt is used.
+		original_prompt (str):
+			The prompt used to obtain the selected source's activations.
+			The parameter name is retained for compatibility.
 		activation_cache (dict or ActivationCache):
-			Prepared clean-prompt activations, with BOS-inclusive positions.
+			Prepared original activations, with BOS-inclusive positions.
 		top_k (int, optional):
 			Number of tokens to return per component.
 			Must be positive and not exceed the vocabulary size. Defaults to 5.
+		source (str, optional):
+			Activation source, 'clean' or 'counterfactual'. Determines the
+			output field; the prompt and cache must match. Defaults to 'clean'.
 		_prompt (tuple[torch.Tensor, list[str]], optional):
 			Previously computed token IDs and strings, used to avoid
 			repeated tokenization. Defaults to None.
@@ -177,7 +189,8 @@ def decode_circuit_components(
 
 	Returns:
 		dict:
-			The same graph, updated with a 'component_logit_lens' field
+			The same graph, updated with a 'component_logit_lens' (clean)
+			or 'component_logit_lens_counterfactual' field
 			for each MLP and attention node. Available readouts contain
 			the selected position, its token, and the top-k tokens with
 			their ranks and probabilities. Unavailable readouts are
@@ -191,9 +204,11 @@ def decode_circuit_components(
 	if not nodes:
 		return graph
 
-	# Prepare or reuse the clean prompt tokenization.
+	field = READOUT_FIELDS[source]
+
+	# Prepare or reuse the selected prompt tokenization.
 	if _prompt is None:
-		tokens = model.to_tokens(clean_prompt, prepend_bos=True)
+		tokens = model.to_tokens(original_prompt, prepend_bos=True)
 		strings = cast(
 			list[str],
 			model.to_str_tokens(tokens[0], prepend_bos=False)
@@ -212,7 +227,7 @@ def decode_circuit_components(
 
 	# Extract component vectors.
 	for i, node in enumerate(nodes):
-		node["component_logit_lens"] = {"available": False}
+		node[field] = {"available": False}
 		vector = _component_vector(
 			model, node, activation_cache, positions[i], 0,
 		)
@@ -229,7 +244,7 @@ def decode_circuit_components(
 			continue
 
 		# Update the node with the decoded readouts.
-		nodes[i]["component_logit_lens"] = {
+		nodes[i][field] = {
 			"available": True,
 			"convention": "isolated_component_softmax",
 			"position": positions[i],
@@ -241,36 +256,46 @@ def decode_circuit_components(
 
 
 class LiveComponentLogitLens:
-	"""Prepare clean activations once and memoize readouts for one search job."""
+	"""Retain original activations and memoize readouts for one job and source.
+
+	Separate instances for clean and counterfactual prompts keep activations
+	and readouts source-local while sharing extraction and decoding logic.
+	"""
 
 	@torch.no_grad()
 	def __init__(
 		self,
 		model: HookedTransformer,
-		clean_prompt: str,
+		original_prompt: str,
 		activation_cache: dict | ActivationCache | None = None,
 		*,
 		top_k: int = 5,
+		source: ActivationSource = "clean",
 	) -> None:
-		"""Prepare and store clean-prompt activations for component decoding.
+		"""Prepare and store original activations for component decoding.
 		Reuse the supplied cache when available, collecting missing
 		activations with at most one additional forward pass.
 
 		Args:
 			model (HookedTransformer):
 				The transformer model.
-			clean_prompt (str):
-				The clean prompt used to obtain component activations.
+			original_prompt (str):
+				The prompt used to obtain the selected source's activations.
+				The parameter name is retained for compatibility.
 			activation_cache (dict or ActivationCache, optional):
-				Previously computed clean-prompt activations. Defaults to None.
+				Previously computed original activations. Defaults to None.
 			top_k (int, optional):
 				The number of highest-probability tokens to return per
 				component, limited to the vocabulary size. Defaults to 5.
+			source (str, optional):
+				Activation source, 'clean' or 'counterfactual'. The prompt and
+				cache must match this source. Defaults to 'clean'.
 		"""
 		self.model = model
-		self.clean_prompt = clean_prompt
+		self.original_prompt = original_prompt
 		self.top_k = top_k
-		tokens = model.to_tokens(clean_prompt, prepend_bos=True)
+		self.source = source
+		tokens = model.to_tokens(original_prompt, prepend_bos=True)
 		strings = cast(list[str], model.to_str_tokens(tokens[0], prepend_bos=False))
 		self.prompt = tokens, strings
 		self.activations: dict[str, torch.Tensor] = {}
@@ -318,10 +343,11 @@ class LiveComponentLogitLens:
 
 		Returns:
 			dict:
-				The same graph, updated with a 'component_logit_lens'
+				The same graph, updated with the selected source's readout
 				field for each MLP and attention node.
 		"""
 		occurrences: dict[tuple, list[dict]] = {}
+		field = READOUT_FIELDS[self.source]
 		
 		# Group occurrences of the same component at the same position.
 		for node in graph.get("nodes", []):
@@ -339,15 +365,16 @@ class LiveComponentLogitLens:
 
 		if pending:
 			decode_circuit_components(
-				self.model, {"nodes": list(pending.values())}, self.clean_prompt,
+				self.model, {"nodes": list(pending.values())}, self.original_prompt,
 				self.activations, top_k=self.top_k,
+				source=self.source,
 				_prompt=self.prompt, _token_cache=self.token_cache,
 			)
 			# Cache the newly computed readouts.
-			self.readouts.update((key, node["component_logit_lens"]) for key, node in pending.items())
+			self.readouts.update((key, node[field]) for key, node in pending.items())
 		
 		# Update all nodes with their corresponding readouts.
 		for key, nodes in occurrences.items():
 			for node in nodes:
-				node["component_logit_lens"] = self.readouts[key]
+				node[field] = self.readouts[key]
 		return graph

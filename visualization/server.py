@@ -52,7 +52,7 @@ from ipe.graph_search import (
 	TreeMessagePatching_LimitedLevelWidth,
 )
 from ipe.webutils.serialization import graph_from_paths, graph_from_tree, node_to_dict
-from ipe.webutils.component_logit_lens import LiveComponentLogitLens
+from ipe.webutils.component_logit_lens import LiveComponentLogitLens, READOUT_FIELDS
 from ipe.webutils.path_probabilities import PathProbabilityCollector, DEFAULT_TOP_K
 from ipe.webutils import acdc_bridge
 
@@ -115,11 +115,12 @@ def _scrub(x):
 		return x if math.isfinite(x) else None
 	if isinstance(x, dict):
 		clean = {k: _scrub(v) for k, v in x.items()}
-		lens = clean.get("component_logit_lens")
-		if isinstance(lens, dict) and any(
-			item.get("probability") is None for item in lens.get("top_tokens", [])
-		):
-			clean["component_logit_lens"] = {"available": False}
+		for field in READOUT_FIELDS.values():
+			lens = clean.get(field)
+			if isinstance(lens, dict) and any(
+				item.get("probability") is None for item in lens.get("top_tokens", [])
+			):
+				clean[field] = {"available": False}
 		return clean
 	if isinstance(x, (list, tuple)):
 		return [_scrub(v) for v in x]
@@ -366,7 +367,8 @@ def _run_search(job: Job, req: SearchRequest) -> None:
 		elif kind == "admit":
 			node = node_to_dict(event["node"])
 			parent = node_to_dict(event["parent"])
-			lens.enrich({"nodes": [node, parent]})
+			for lens in lenses:
+				lens.enrich({"nodes": [node, parent]})
 			job.push({
 				"event": "admit",
 				"depth": event["depth"],
@@ -376,7 +378,8 @@ def _run_search(job: Job, req: SearchRequest) -> None:
 			})
 		elif kind == "path_complete":
 			path = [node_to_dict(n) for n in event["path"]]
-			lens.enrich({"nodes": path})
+			for lens in lenses:
+				lens.enrich({"nodes": path})
 			job.push({
 				"event": "path_complete",
 				"depth": event["depth"],
@@ -434,12 +437,21 @@ def _run_search(job: Job, req: SearchRequest) -> None:
 				top_k=req.probability_top_k,
 			)
 			job.push({"event": "status", "status": "running", "message": "Preparing live component readouts..."})
-			lens = LiveComponentLogitLens(model, req.prompts[0], experiment.cache, top_k=9)
+			lenses = [LiveComponentLogitLens(model, req.prompts[0], experiment.cache, top_k=9)]
+			
+			cf_tokens = None
+			if has_cf:
+				lenses.append(LiveComponentLogitLens(
+					model, req.cf_prompts[0], experiment.cf_cache,
+					top_k=9, source="counterfactual",
+				))
+				cf_tokens = lenses[-1].prompt[1]
 			if job.cancel_requested:
 				raise SearchCancelled()
 
 			tokens = model.to_str_tokens(req.prompts[0], prepend_bos=True)
 			job.push({"event": "meta", "tokens": tokens,
+					  "cf_tokens": cf_tokens, "mode": req.mode,
 					  "n_layers": model.cfg.n_layers, "n_heads": model.cfg.n_heads,
 					  "positional": req.positional})
 
@@ -466,13 +478,15 @@ def _run_search(job: Job, req: SearchRequest) -> None:
 			runtime = time.time() - t0
 			job.push({"event": "status", "status": "running",
 					  "message": "Decoding discovered components from the clean prompt..."})
-			lens.enrich(graph)
-			del lens
+			for lens in lenses:
+				lens.enrich(graph)
+			del lens, lenses
 
 			job.result = _scrub({
 				"graph": graph,
 				"meta": {
 					"tokens": tokens,
+					"cf_tokens": cf_tokens,
 					"n_layers": model.cfg.n_layers,
 					"n_heads": model.cfg.n_heads,
 					"positional": req.positional,

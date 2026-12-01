@@ -10,6 +10,7 @@ torch = pytest.importorskip("torch")
 
 from ipe.webutils.component_logit_lens import (
 	_component_vector, _isolated_readouts, decode_circuit_components, LiveComponentLogitLens,
+	READOUT_FIELDS,
 )
 
 
@@ -667,6 +668,60 @@ def test_live_readouts_share_q_kv_payloads_but_remain_job_local():
 	model.run_with_cache.assert_not_called()
 
 
+@pytest.mark.parametrize("kind", ["mlp", "attn"])
+@pytest.mark.parametrize("position", [0, 1, None])
+def test_sources_retain_original_first_rows_and_memoize_separate_readouts(kind, position):
+	model, clean_cache, weights = _make_readout_contract()
+	cf_tokens = torch.tensor([[0, 3, 4, 5]])
+	model.to_tokens.side_effect = lambda prompt, **kwargs: (
+		cf_tokens if prompt == "counterfactual" else torch.tensor([[0, 1, 2]])
+	)
+	activation = torch.tensor([
+		[[0., -1.], [-2., 1.], [1., -3.], [-1., 2.]],
+		[[99., 99.]] * 4,
+	])
+	cf_cache = {"blocks.0.hook_mlp_out": activation, "blocks.0.attn.hook_z": activation.unsqueeze(2)}
+	clean_vector = clean_cache["blocks.0.hook_mlp_out"][0, 2 if position is None else position].clone()
+	cf_vector = activation[0, 3 if position is None else position].clone()
+	lenses = [
+		LiveComponentLogitLens(model, "clean", clean_cache),
+		LiveComponentLogitLens(model, "counterfactual", cf_cache, source="counterfactual"),
+	]
+	for lens, cache in zip(lenses, [clean_cache, cf_cache]):
+		for name, value in cache.items():
+			torch.testing.assert_close(lens.activations[name], value[:1])
+			assert lens.activations[name].data_ptr() != value.data_ptr()
+			assert lens.activations[name].shape[0] == 1
+		for value in cache.values():
+			value.zero_()  # Subsequent search/cache changes must not affect either source.
+	node = dict(id="component", kind=kind, layer=0, head=0, position=position, kv_position=0)
+	graph = {"nodes": [node, dict(node, id="duplicate")], "edges": []}
+	lenses[0].enrich(graph)
+	clean = node["component_logit_lens"]
+	assert "component_logit_lens_counterfactual" not in node  # No unconditional second decoding.
+	lenses[1].enrich(graph)
+	assert node["component_logit_lens"] is clean
+	assert model.unembed.call_count == model.ln_final.call_count == 2
+
+	for lens, vector, prompt_position in zip(
+		lenses, [clean_vector, cf_vector],
+		[2 if position is None else position, 3 if position is None else position],
+	):
+		field = READOUT_FIELDS[lens.source]
+		readout = node[field]
+		probabilities, ids = (vector / 2 @ weights).float().softmax(-1).topk(5)
+		assert readout["position"] == prompt_position
+		assert readout["position_token"] == lens.prompt[1][prompt_position]
+		assert [item["token"] for item in readout["top_tokens"]] == [f" token{i}" for i in ids.tolist()]
+		assert [item["probability"] for item in readout["top_tokens"]] == pytest.approx(probabilities.tolist())
+		lens.enrich(graph)
+		assert all(n[field] is readout for n in graph["nodes"])
+		assert len(lens.readouts) == 1
+	assert node["component_logit_lens"] != node["component_logit_lens_counterfactual"]
+	assert model.unembed.call_count == 2
+	model.run_with_cache.assert_not_called()
+
+
 @pytest.mark.parametrize("position", [0, 1, None])
 @pytest.mark.parametrize("kv_position", [0, 1, None])
 def test_inspector_readouts_use_query_not_kv_and_keep_full_vocabulary_softmax(position, kv_position):
@@ -704,20 +759,21 @@ def test_nonfinite_last_token_readout_is_unavailable():
 # JSON transport: invalid component probabilities must not reach the browser.
 
 @pytest.mark.parametrize("invalid", [None, float("nan"), float("inf"), -float("inf")])
-def test_server_scrubs_invalid_component_readouts_without_mutating_payload(invalid):
+@pytest.mark.parametrize("field", READOUT_FIELDS.values())
+def test_server_scrubs_invalid_component_readouts_without_mutating_payload(invalid, field):
 	from visualization.server import Job, _scrub
 
 	def node(probability):
-		return {"component_logit_lens": {
+		return {field: {
 			"available": True, "top_tokens": [{"token": "test", "probability": probability}],
 		}}
 
 	payload = {"graph": {"nodes": [node(invalid), node(0.0), node(0.25)]}, "metric": float("nan")}
 	clean = _scrub(payload)
-	assert clean["graph"]["nodes"][0]["component_logit_lens"] == {"available": False}
+	assert clean["graph"]["nodes"][0][field] == {"available": False}
 	assert clean["graph"]["nodes"][1:] == payload["graph"]["nodes"][1:]
 	assert clean["metric"] is None
-	assert payload["graph"]["nodes"][0]["component_logit_lens"]["available"]
+	assert payload["graph"]["nodes"][0][field]["available"]
 	assert json.loads(json.dumps(clean, allow_nan=False)) == clean
 	assert _scrub(clean) == clean
 	job = Job("test", {})

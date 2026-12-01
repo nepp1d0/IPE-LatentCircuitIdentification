@@ -361,10 +361,39 @@ test("Inspector container width and Clear/header stability preserve manual circu
 		})()`);
 		await clickAt(...componentPoint);
 		let decoded = await decoding();
+		assert.equal(decoded.values.length, 0, "legacy denoising result defaults to an unavailable counterfactual readout");
+		assert.equal(await evaluate(`document.querySelector('#component-decoding-source button[data-value="counterfactual"]').getAttribute('aria-pressed')`), "true");
+		await evaluate(`document.querySelector('#component-decoding-source button[data-value="clean"]').click()`);
+		decoded = await decoding();
 		assert.equal(decoded.name, "A5H9");
 		assert.deepEqual(decoded.values, ["0.2500", "0.1250", "0.0313", "0.0200", "0.0100", "0.0050", "0.0020", "0.0010", "1.000e-10"]);
 		assertHistogram(decoded, "default panel");
 		assert.ok(decoded.labels.some(label=>label.inside) && decoded.labels.some(label=>!label.inside), "default panel covers both value placements");
+		// Exercise the real selector and shared probability geometry, without inference.
+		await evaluate(`(() => {
+			const node=state.result.graph.nodes.find(n=>n.id==='a');
+			state.result.meta.cf_tokens=[...state.result.meta.tokens];
+			state.result.meta.cf_tokens[10]=' corrupt';
+			node.component_logit_lens_counterfactual={...node.component_logit_lens,position_token:' corrupt',
+				top_tokens:node.component_logit_lens.top_tokens.map((item,i)=>({...item,
+					token:' cf-'+i,probability:i===0?.6:item.probability/2}))};
+			updateComponentDecoding();
+		})()`);
+		const sharedClean = await decoding();
+		const cleanFill = await evaluate(`getComputedStyle(document.querySelector('.component-decoding-bar')).fill`);
+		await evaluate(`document.querySelector('#component-decoding-source button[data-value="counterfactual"]').click()`);
+		const sharedCf = await decoding();
+		assertHistogram(sharedCf, "counterfactual source");
+		assert.deepEqual(sharedClean.ticks, sharedCf.ticks);
+		assert.deepEqual(sharedClean.tickX, sharedCf.tickX);
+		assert.ok(Math.abs(sharedCf.bars[0] / sharedClean.bars[0] - 2.4) < 1e-9);
+		assert.match(sharedCf.text, /Query\/output position: 10 \("␠corrupt"\)/);
+		assert.equal(await evaluate(`getComputedStyle(document.querySelector('.component-decoding-bar')).fill`), cleanFill);
+		assert.equal(await evaluate(`document.querySelector('#component-decoding-source button[data-value="counterfactual"]').getAttribute('aria-pressed')`), "true");
+		for (const key of ["view", "selection", "geometry", "lanes"]) assert.equal((await measure())[key], initial[key], key);
+		await evaluate(`document.querySelector('#component-decoding-source button[data-value="clean"]').click();
+			delete state.result.graph.nodes.find(n=>n.id==='a').component_logit_lens_counterfactual;
+			delete state.result.meta.cf_tokens;updateComponentDecoding()`);
 		assert.equal(await evaluate(`document.querySelector('.component-decoding-disclaimer').textContent`),
 			"Exploratory component projection, not the full model's next-token probabilities or the selected path's causal contribution.");
 		assert.doesNotMatch(decoded.text, /Zero-based positions|⇥ tab|↵ newline/);
@@ -372,9 +401,9 @@ test("Inspector container width and Clear/header stability preserve manual circu
 		assert.deepEqual(await evaluate(`['.component-decoding-token','.component-decoding-probability','.component-decoding-tick']
 			.map(s=>getComputedStyle(document.querySelector(s)).fontSize)`), ["11px", "11px", "11px"]);
 		const expectedExplanation = [
-			"The chart shows the top tokens obtained by projecting the selected component's output into the vocabulary space using a logit lens.",
-			"For attention heads, the full output at the query position is decoded, rather than the isolated message of the selected path.",
-			"Token positions are zero-based and include BOS. Token labels refer to the first clean prompt: ␠ indicates a space, ⇥ a tab, and ↵ a newline.",
+			"The chart projects the component's original clean or counterfactual output through a logit lens, before any patching intervention.",
+			"For attention heads, the full query-position output is decoded, not the selected path's message. Readouts are not actual patched activations, exact transferred differences, or causal contributions.",
+			"Positions are zero-based, include BOS and refer to the first prompt of the selected source: ␠ space, ⇥ tab, ↵ newline. Both sources share a probability scale.",
 		];
 		assert.equal(await evaluate(`document.querySelector('#component-decoding-info-popover strong').textContent`), "About Component Decoding");
 		assert.deepEqual(await evaluate(`[...document.querySelectorAll('#component-decoding-info-popover p')].map(n=>n.textContent)`), expectedExplanation);

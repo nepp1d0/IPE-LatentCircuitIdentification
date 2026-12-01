@@ -43,6 +43,32 @@ test("explicit all-position components use the last clean token, while position 
 	}
 });
 
+test("source selection uses its own readout and prompt positions, never a clean fallback", () => {
+	for (const kind of ["attn", "mlp"]) for (const position of [0, 2, null]) {
+		const { node, occurrence } = fixture({ kind, position });
+		const sourceMeta = { ...meta, cf_tokens: ["BOS", " cf-first", " cf-middle", " cf-last"] };
+		const cfPosition = position ?? 3;
+		node.component_logit_lens_counterfactual = { ...node.component_logit_lens,
+			position: cfPosition, position_token: sourceMeta.cf_tokens[cfPosition],
+			top_tokens: [{ token: " counterfactual-only", probability: .6 }] };
+		const original = JSON.stringify(node);
+		const clean = D.readoutFor(occurrence, node, sourceMeta, "clean");
+		const cf = D.readoutFor(occurrence, node, sourceMeta, "counterfactual");
+		assert.equal(clean.available, true);
+		assert.equal(cf.available, true);
+		assert.equal(cf.position, cfPosition);
+		assert.equal(cf.positionToken, sourceMeta.cf_tokens[cfPosition]);
+		assert.equal(cf.fallback, position === null);
+		assert.deepEqual(cf.topTokens, node.component_logit_lens_counterfactual.top_tokens);
+		assert.notDeepEqual(clean.topTokens, cf.topTokens);
+		assert.equal(JSON.stringify(node), original);
+		assert.equal(D.readoutFor(occurrence, node, { ...sourceMeta, cf_tokens: ["wrong"] }, "counterfactual").available, false);
+		delete node.component_logit_lens_counterfactual;
+		assert.equal(D.readoutFor(occurrence, node, sourceMeta, "counterfactual").available, false);
+		assert.equal(D.readoutFor(occurrence, node, sourceMeta, "clean").available, true);
+	}
+});
+
 test("missing, mismatched and invalid positions or conventions never guess a cached decoding", () => {
 	for (const position of [undefined, -1, 1.5, "2", NaN, Infinity, 999]) {
 		const { node, occurrence } = fixture({ position });
@@ -109,6 +135,21 @@ test("chart margins, row spacing and tick density adapt to the available width",
 	}
 	assert.ok(D.chartGeometry(480, node.component_logit_lens.top_tokens).scale.ticks.length
 		> D.chartGeometry(180, node.component_logit_lens.top_tokens).scale.ticks.length);
+});
+
+test("both activation sources share probability ticks and plot geometry, including narrow value-label margins", () => {
+	const clean = [{ probability: .189 }, { probability: 1e-10 }];
+	const cf = [{ probability: .6 }, { probability: .2 }, { probability: 0 }];
+	const scaleTokens = [...clean, ...cf];
+	for (const width of [160, 180, 300, 480]) {
+		const a = D.chartGeometry(width, clean, scaleTokens), b = D.chartGeometry(width, cf, scaleTokens);
+		assert.deepEqual(a.scale, b.scale);
+		assert.ok(a.scale.maximum >= .6);
+		assert.equal(a.plotWidth, b.plotWidth);
+		assert.equal(a.left, b.left);
+		assert.equal(a.height, clean.length * 18 + 4);
+		assert.equal(b.height, cf.length * 18 + 4);
+	}
 });
 
 test("narrow charts keep useful bar width and reserve space only for labels that need it", () => {

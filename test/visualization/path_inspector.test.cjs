@@ -100,6 +100,11 @@ function appHarness(inspectorWidth = "480px") {
 	get("#component-decoding-info-wrap").appendChild(get("#component-decoding-info"));
 	get("#component-decoding-info-wrap").appendChild(get("#component-decoding-info-popover"));
 	get("#component-decoding-info-popover").hidden = true;
+	for (const source of ["clean", "counterfactual"]) {
+		const button = make("button");
+		button.setAttribute("data-value", source);
+		get("#component-decoding-source").appendChild(button);
+	}
 	get("#path-sort-wrap").appendChild(get("#path-sort-toggle"));
 	get("#path-sort-wrap").appendChild(get("#path-sort-popover"));
 	get("#path-sort-popover").appendChild(get("#path-sort"));
@@ -152,6 +157,8 @@ function snapshotGraph(get) {
 }
 
 const pathButtons = (app) => app.get("#path-list").querySelectorAll(".path-select");
+const sourceButton = (app, source) => app.get("#component-decoding-source").querySelectorAll("button")
+	.find((button) => button.dataset.value === source);
 
 describe("Local graph JSON import", () => {
 	function exportedResult(method = "path", mode = "noising") {
@@ -229,8 +236,21 @@ describe("Local graph JSON import", () => {
 			pathButtons(app)[2].emit("click");
 			assert.equal(app.state.pathExplorer.selectedId, "path-3");
 			app.get("#selected-path-diagram").querySelectorAll(".path-component").find((n) => n.dataset.kind === "attn").emit("click");
+			if (mode === "denoising") {
+				assert.match(app.get("#component-decoding-content").textContent, /counterfactual-prompt/);
+				sourceButton(app, "clean").emit("click"); // Legacy denoising results still expose recorded clean data.
+			}
 			assert.match(app.get("#component-decoding-content").textContent, /␠decoded/);
 			assert.equal(app.get("#component-decoding-content").querySelectorAll(".component-decoding-bar").length, 1);
+			app.get("#grid").querySelectorAll(".chip").find((n) => n.dataset.id === "a").emit("mouseenter");
+			const tooltip = app.get("#tooltip").innerHTML;
+			assert.match(tooltip, mode === "denoising" ? /Counterfactual Decoding/ : /Clean Decoding/);
+			if (mode === "denoising") {
+				assert.match(tooltip, /Readout unavailable/); // Older exports contain only clean readouts.
+				assert.doesNotMatch(tooltip, /␠decoded/);
+			} else {
+				assert.match(tooltip, /␠decoded/);
+			}
 			assert.ok(app.get("#grid").querySelectorAll(".path-stroke").length > 0);
 			assert.deepEqual(app.requests, [], "import and subsequent exploration must not call tokenize/search/inference APIs");
 		});
@@ -1020,6 +1040,138 @@ describe("Component decoding within the selected path", () => {
 	const chart = (app) => app.get("#component-decoding-content");
 	const selectComponent = (app, kind) => components(app).find((g) => g.dataset.kind === kind).emit("click");
 
+	for (const method of ["tree", "path"]) for (const mode of ["noising", "denoising"]) {
+		test(`${method}/${mode}: imported panel defaults to circuit mode; switching does not affect hover or selection`, async () => {
+			const app = appHarness(), graph = decodedFixture(method), result = saved(graph, method);
+			Object.assign(result.meta, { mode, cf_tokens: ["BOS", " corrupt"] });
+			for (const node of graph.nodes.filter((n) => ["attn", "mlp"].includes(n.kind))) {
+				node.component_logit_lens_counterfactual = {
+					...node.component_logit_lens, position_token: " corrupt",
+					top_tokens: node.component_logit_lens.top_tokens.map((item) => ({
+						...item, token: ` cf:${node.id}<${item.rank}>`, probability: item.probability / 2,
+					})),
+				};
+			}
+			const original = JSON.stringify(result);
+			await app.importGraphFile({ name: "both-sources.json", text: async () => original });
+			assert.equal(app.get("#component-decoding-source").hidden, true);
+			app.onClickNode({ id: "a" });
+			selectComponent(app, "attn");
+			app.render();
+			// Editing the next experiment must not change the displayed circuit's source.
+			app.state.mode = mode === "noising" ? "denoising" : "noising";
+			const selection = app.state.componentSelection, path = app.state.pathExplorer.selectedId;
+			const defaultSource = mode === "denoising" ? "counterfactual" : "clean";
+			assert.equal(sourceButton(app, defaultSource).getAttribute("aria-pressed"), "true");
+			assert.match(chart(app).textContent, mode === "denoising" ? /␠cf:a<1>/ : /␠a<0>/);
+			const geometry = snapshotGraph(app.get), diagram = [...components(app)];
+			const ticks = chart(app).querySelectorAll(".component-decoding-tick").map((n) => n.textContent);
+			const width = Number(chart(app).querySelectorAll(".component-decoding-bar")[0].attrs.width);
+			const alternate = mode === "denoising" ? "clean" : "counterfactual";
+			sourceButton(app, alternate).emit("click");
+			assert.equal(app.get("#component-decoding-source").hidden, false);
+			assert.equal(sourceButton(app, alternate).getAttribute("aria-pressed"), "true");
+			assert.match(chart(app).textContent, mode === "denoising" ? /␠a<0>/ : /␠cf:a<1>/);
+			assert.match(chart(app).textContent, mode === "denoising" ? /Query\/output position: 1 \("word"\)/ : /Query\/output position: 1 \("␠corrupt"\)/);
+			assert.deepEqual(chart(app).querySelectorAll(".component-decoding-tick").map((n) => n.textContent), ticks);
+			assert.equal(Number(chart(app).querySelectorAll(".component-decoding-bar")[0].attrs.width) / width,
+				mode === "denoising" ? 2 : .5);
+			const panel = chart(app).textContent;
+			for (const id of ["a", "b", "second-head"]) {
+				const chip = app.get("#grid").querySelectorAll(".chip").find((n) => n.dataset.id === id);
+				chip.emit("mouseenter", { clientX: 100, clientY: 100 });
+				const tooltip = app.get("#tooltip").innerHTML;
+				assert.match(tooltip, mode === "denoising" ? /Counterfactual Decoding/ : /Clean Decoding/);
+				assert.ok(tooltip.includes(mode === "denoising" ? `␠cf:${id}&lt;1&gt;` : `␠${id}&lt;0&gt;`));
+				assert.equal((tooltip.match(/<code>/g) || []).length, 5);
+				assert.match(tooltip, mode === "denoising" ? /0\.10000/ : /0\.20000/);
+				assert.match(tooltip, mode === "denoising" ? /␠corrupt/ : /word/);
+				chip.emit("mouseleave");
+				assert.equal(app.get("#tooltip").hidden, true);
+			}
+			assert.equal(chart(app).textContent, panel);
+			assert.equal(app.state.componentSelection, selection);
+			assert.equal(app.state.pathExplorer.selectedId, path);
+			assert.deepEqual(snapshotGraph(app.get), geometry);
+			assert.deepEqual(components(app), diagram);
+			selectComponent(app, "mlp");
+			assert.equal(app.state.componentDecodingSource, alternate);
+			assert.match(chart(app).textContent, alternate === "clean" ? /␠b<0>/ : /␠cf:b<1>/);
+			pathButtons(app)[2].emit("click");
+			selectComponent(app, "attn");
+			assert.equal(sourceButton(app, alternate).getAttribute("aria-pressed"), "true");
+			assert.match(chart(app).textContent, alternate === "clean" ? /␠a<0>/ : /␠cf:a<1>/);
+			// Loading a new circuit resets the preference from its own mode.
+			const next = JSON.parse(original);
+			next.meta.runtime = 2;
+			await app.importGraphFile({ name: "next-circuit.json", text: async () => JSON.stringify(next) });
+			assert.equal(app.state.componentDecodingSource, null);
+			app.onClickNode({ id: "a" });
+			selectComponent(app, "attn");
+			assert.equal(sourceButton(app, defaultSource).getAttribute("aria-pressed"), "true");
+			// Exporting the displayed result and importing it retains both fields.
+			await app.importGraphFile({ name: "roundtrip.json", text: async () => JSON.stringify(app.state.result) });
+			assert.equal(JSON.stringify(app.state.result.graph.nodes.find((n) => n.id === "a").component_logit_lens_counterfactual.top_tokens),
+				JSON.stringify(graph.nodes.find((n) => n.id === "a").component_logit_lens_counterfactual.top_tokens));
+			assert.equal(JSON.stringify(result), original);
+			assert.deepEqual(app.requests, []);
+		});
+
+		test(`${method}/${mode}: live hover uses streamed circuit metadata and retains both readouts when merging`, () => {
+			const app = appHarness(), graph = decodedFixture(method);
+			const node = graph.nodes.find((n) => n.id === "a");
+			node.component_logit_lens_counterfactual = {
+				...node.component_logit_lens, position_token: " corrupt",
+				top_tokens: [{ rank: 1, token: " live-cf", probability: .3 }],
+			};
+			const job = { method, params: { mode }, displayActive: true, liveState: app.createLiveGraphState() };
+			app.state.method = method;
+			app.state.activeJob = job;
+			app.openStream("live", job);
+			const emit = (event) => app.state.es.onmessage({ data: JSON.stringify(event) });
+			emit({ event: "meta", tokens: ["BOS", "word"], cf_tokens: ["BOS", " corrupt"],
+				mode, n_layers: 2, n_heads: 2, positional: true });
+			const parent = graph.nodes.find((n) => n.id === "f");
+			const unavailable = { ...node, component_logit_lens: { available: false },
+				component_logit_lens_counterfactual: { available: false } };
+			if (method === "tree") {
+				for (const entry of [unavailable, node, unavailable]) {
+					emit({ event: "admit", node: entry, parent, contribution: .5 });
+				}
+				app.attachLiveGraph(job); // Drains all queued admissions.
+			} else {
+				for (const entry of [unavailable, node, unavailable]) {
+					emit({ event: "path_complete", path: [entry, parent], contribution: .5 });
+				}
+			}
+			app.state.mode = mode === "denoising" ? "noising" : "denoising";
+			app.render();
+			app.get("#grid").querySelectorAll(".chip").find((n) => n.dataset.id === "a").emit("mouseenter");
+			const tooltip = app.get("#tooltip").innerHTML;
+			assert.match(tooltip, mode === "denoising" ? /Counterfactual Decoding.*␠live-cf/ : /Clean Decoding.*␠a&lt;0&gt;/);
+			assert.doesNotMatch(tooltip, /unavailable/);
+			assert.equal(app.state.result, null);
+		});
+	}
+
+	test("zero-patching and older circuits expose an explicit unavailable counterfactual state without losing clean access", () => {
+		const app = appHarness(), result = saved(decodedFixture());
+		app.state.savedResults.path = result;
+		app.restoreSavedResult("path");
+		app.onClickNode({ id: "a" });
+		selectComponent(app, "attn");
+		assert.match(chart(app).textContent, /␠a<0>/);
+		sourceButton(app, "counterfactual").emit("click");
+		assert.match(chart(app).textContent, /counterfactual-prompt/);
+		assert.equal(chart(app).querySelectorAll(".component-decoding-row").length, 0);
+		selectComponent(app, "mlp");
+		assert.equal(app.state.componentDecodingSource, "counterfactual");
+		assert.equal(sourceButton(app, "counterfactual").getAttribute("aria-pressed"), "true");
+		sourceButton(app, "clean").emit("click");
+		assert.match(chart(app).textContent, /␠b<0>/);
+		assert.deepEqual(app.requests, []);
+	});
+
 	for (const method of ["tree", "path"]) test(`${method}: clicking/keyboard-decoding leaves path, graph and cached scores unchanged`, () => {
 		const app = appHarness(), graph = decodedFixture(method);
 		const cached = saved(graph, method), original = JSON.stringify(cached);
@@ -1236,6 +1388,16 @@ describe("Component decoding within the selected path", () => {
 		selectComponent(app, "attn");
 		assert.equal(chart(app).textContent, decoding);
 		assert.match(components(app).find((g) => g.dataset.kind === "attn").textContent, /Source positions: all eligible/);
+		result.meta.cf_tokens = ["BOS", " different", " longer"];
+		graph.nodes.find((n) => n.id === "a").component_logit_lens_counterfactual = {
+			available: true, convention: "isolated_component_softmax", position: 2, position_token: " longer",
+			top_tokens: [{ token: " cf-only", probability: .3 }],
+		};
+		sourceButton(app, "counterfactual").emit("click");
+		assert.match(chart(app).textContent, /Query\/output position: 2 \("␠longer"\)/);
+		assert.match(chart(app).textContent, /last counterfactual-prompt token/);
+		assert.match(chart(app).textContent, /␠cf-only/);
+		assert.doesNotMatch(chart(app).textContent, /last clean-prompt token/);
 	});
 
 	test("unsupported/missing/invalid readouts and empty circuits replace, rather than retain, the previous chart", () => {
@@ -1365,6 +1527,15 @@ describe("Always-visible final path probabilities", () => {
 			Object.assign(path.probability_comparison.tokens[0], { token_id: 5335, token: " Mary" });
 			Object.assign(path.probability_comparison.tokens[1], { token_id: 1757, token: " John" });
 		}
+		result.meta.cf_tokens = ["BOS", " corrupt"];
+		result.graph.path_provenance.occurrences = result.graph.path_provenance.paths.flatMap((path) =>
+			path.node_ids.map((id) => ({ ...result.graph.nodes.find((n) => n.id === id),
+				id: `${path.id}-${id}`, node_id: id })));
+		const head = result.graph.nodes.find((n) => n.id === "a");
+		head.component_logit_lens = { available: true, convention: "isolated_component_softmax",
+			position: 1, position_token: "word", top_tokens: [{ token: " Mary", probability: .2 }, { token: " John", probability: .1 }] };
+		head.component_logit_lens_counterfactual = { ...head.component_logit_lens, position_token: " corrupt",
+			top_tokens: [{ token: " John", probability: .2 }, { token: " Mary", probability: .1 }] };
 		const original = JSON.stringify(result);
 		app.state.savedResults.path = result;
 		app.restoreSavedResult("path");
@@ -1373,6 +1544,20 @@ describe("Always-visible final path probabilities", () => {
 		const groups = app.get("#path-list").querySelectorAll(".path-probability-bar-group");
 		assert.deepEqual(groups.slice(0, 4).map((g) => [g.dataset.role, g.dataset.roleMatch]),
 			[["target", "leading-space"], ["target", "leading-space"], ["counterfactual", "leading-space"], ["counterfactual", "leading-space"]]);
+		app.get("#selected-path-diagram").querySelectorAll(".path-component").find((n) => n.dataset.kind === "attn").emit("click");
+		const colors = groups.map((g) => g.children.map((n) => n.attrs.fill));
+		const path = app.state.pathExplorer.selectedId, selection = app.state.componentSelection, before = charts(app);
+		for (const source of ["counterfactual", "clean"]) {
+			sourceButton(app, source).emit("click");
+			assert.equal(app.get("#component-decoding-content").querySelectorAll(".component-decoding-token")[0].attrs["data-token"],
+				source === "clean" ? " Mary" : " John");
+			assert.deepEqual(charts(app), before);
+			assert.deepEqual(groups.map((g) => g.children.map((n) => n.attrs.fill)), colors);
+			assert.equal(app.state.pathExplorer.selectedId, path);
+			assert.equal(app.state.componentSelection, selection);
+			assert.equal(app.state.mode, "noising");
+		}
+		assert.deepEqual(app.requests, []);
 		assert.equal(JSON.stringify(result), original);
 		assert.equal(app.get("#path-probability-guide").textContent, "CleanPatchedTargetCounterfactualOther");
 		assert.match(pathButtons(app)[0].querySelectorAll(".path-score")[0].title, /Logit Difference/);

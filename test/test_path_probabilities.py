@@ -223,12 +223,51 @@ def test_real_search_worker_metrics_directions_and_serialization(tiny_model, mon
 	from visualization import server
 
 	monkeypatch.setattr(server, "get_model", lambda name: tiny_model)
+	capture = Mock(wraps=tiny_model.run_with_cache)
+	monkeypatch.setattr(tiny_model, "run_with_cache", capture)
 	request = server.SearchRequest(prompts=["clean"], targets=[" target"],
 		cf_prompts=["counterfactual"], cf_targets=[" wrong"], method=method,
 		strategy=strategy, mode=mode, metric=metric, min_contribution=0, max_width=20)
 	job = server.Job(f"{method}-{strategy}-{mode}-{metric}", request.model_dump())
 	server._run_search(job, request)
 	assert job.status == "complete", job.error
+	assert capture.call_count == 2  # Only ExperimentManager's original clean/CF forwards.
+	meta = job.result["meta"]
+	live_meta = next(event for event in job.events if event["event"] == "meta")
+	assert live_meta["mode"] == meta["mode"] == mode
+	assert live_meta["cf_tokens"] == meta["cf_tokens"] == tiny_model.to_str_tokens("counterfactual")
+	# Independently decode original forward caches, not path/search activations.
+	with torch.no_grad():
+		_, clean_cache = tiny_model.run_with_cache("clean")
+		_, cf_cache = tiny_model.run_with_cache("counterfactual")
+		distinct = False
+		for node in job.result["graph"]["nodes"]:
+			if node["kind"] not in ("attn", "mlp"):
+				continue
+			for cache, field in [(clean_cache, "component_logit_lens"),
+				(cf_cache, "component_logit_lens_counterfactual")]:
+				position = 2 if node["position"] is None else node["position"]
+				if node["kind"] == "mlp":
+					vector = cache[f"blocks.{node['layer']}.hook_mlp_out"][0, position]
+				else:
+					vector = cache[f"blocks.{node['layer']}.attn.hook_z"][0, position, node["head"]]
+					vector = vector @ tiny_model.blocks[node["layer"]].attn.W_O[node["head"]]
+				probs, ids = tiny_model.unembed(tiny_model.ln_final(vector)).float().softmax(-1).topk(9)
+				readout = node[field]
+				assert readout["position"] == position
+				assert [t["token"] for t in readout["top_tokens"]] == [
+					tiny_model.to_single_str_token(i) for i in ids.tolist()]
+				assert [t["probability"] for t in readout["top_tokens"]] == pytest.approx(probs.tolist(), abs=1e-7)
+			distinct |= node["component_logit_lens"]["top_tokens"] != node["component_logit_lens_counterfactual"]["top_tokens"]
+		assert distinct  # Wrong-source decoding must genuinely fail in either mode.
+	by_id = {n["id"]: n for n in job.result["graph"]["nodes"]}
+	for event in job.events:
+		nodes = ([event["node"], event["parent"]] if event["event"] == "admit" else
+			event["path"] if event["event"] == "path_complete" else [])
+		for node in nodes:
+			if node["kind"] in ("attn", "mlp"):
+				assert node["component_logit_lens"] == by_id[node["id"]]["component_logit_lens"]
+				assert node["component_logit_lens_counterfactual"] == by_id[node["id"]]["component_logit_lens_counterfactual"]
 	context = job.result["meta"]["probability_context"]
 	assert context["available"] is True
 	assert context["reference_label"] == ("Counterfactual" if mode == "denoising" else "Clean")
@@ -276,12 +315,22 @@ def test_zero_and_counterfactual_patching_with_all_position_search(tiny_model, m
 	from visualization import server
 
 	monkeypatch.setattr(server, "get_model", lambda name: tiny_model)
+	capture = Mock(wraps=tiny_model.run_with_cache)
+	monkeypatch.setattr(tiny_model, "run_with_cache", capture)
 	request = server.SearchRequest(prompts=["clean"], targets=[" target"],
 		cf_prompts=["counterfactual"] if has_cf else [], cf_targets=[" wrong"] if has_cf else [],
 		method=method, positional=positional, metric="kl_divergence", min_contribution=0)
 	job = server.Job("patch-configuration", request.model_dump())
 	server._run_search(job, request)
 	assert job.status == "complete", job.error
+	assert capture.call_count == (2 if has_cf else 1)
+	assert job.result["meta"]["cf_tokens"] == (tiny_model.to_str_tokens("counterfactual") if has_cf else None)
+	for node in job.result["graph"]["nodes"]:
+		if node["kind"] in ("attn", "mlp"):
+			assert node["component_logit_lens"]["available"]
+			assert ("component_logit_lens_counterfactual" in node) == has_cf
+			if has_cf:
+				assert node["component_logit_lens_counterfactual"]["available"]
 	context = job.result["meta"]["probability_context"]
 	assert context["available"] is True
 	assert context["patch_type"] == ("counterfactual" if has_cf else "zero")

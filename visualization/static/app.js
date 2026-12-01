@@ -46,6 +46,7 @@ const state = {
 	pathExplorer: null,          // completed-result provenance; independent of hover/cache
 	pathEntries: new Map(),     // sidebar DOM references, separate from cached result data
 	componentSelection: null,  // {path, index}; local to the summary, never graph selection
+	componentDecodingSource: null, // explicit panel preference; null uses the circuit's mode
 	admitQueue: [],          // incoming admit events, revealed one by one
 	fresh: new Map(),        // node id -> reveal timestamp (drives the pulse)
 };
@@ -137,6 +138,7 @@ function clearDisplay(message = "Type a clean prompt to preview the model grid."
 	state.maxAbs = 0;
 	state.meta = null;
 	state.result = null;
+	state.componentDecodingSource = null;
 	state.threshold = 0;
 	state.hover = null;
 	state.displayingLiveRun = false;
@@ -203,8 +205,8 @@ function mergeNode(d, graphState = state) {
 		});
 	} else {
 		cur.merged += 1;
-		if (d.component_logit_lens?.available || !cur.component_logit_lens) {
-			cur.component_logit_lens = d.component_logit_lens;
+		for (const field of ["component_logit_lens", "component_logit_lens_counterfactual"]) {
+			if (d[field]?.available || !cur[field]) cur[field] = d[field];
 		}
 		if (d.contribution !== null && d.contribution !== undefined) {
 			if (cur.contribution === null || cur.contribution === undefined
@@ -267,12 +269,12 @@ function loadGraph(graph, graphState = state, shouldRender = true) {
 	graphState.edges.clear();
 	graphState.maxAbs = 0;
 	for (const n of graph.nodes) {
-		const previousLens = previousNodes.get(n.id)?.component_logit_lens;
-		graphState.nodes.set(n.id, {
-			...n,
-			component_logit_lens: n.component_logit_lens?.available
-				? n.component_logit_lens : previousLens || n.component_logit_lens,
-		});
+		const node = { ...n };
+		for (const field of ["component_logit_lens", "component_logit_lens_counterfactual"]) {
+			const previousLens = previousNodes.get(n.id)?.[field];
+			node[field] = n[field]?.available ? n[field] : previousLens || n[field];
+		}
+		graphState.nodes.set(n.id, node);
 		if (n.contribution !== null && n.contribution !== undefined) {
 			graphState.maxAbs = Math.max(graphState.maxAbs, Math.abs(n.contribution));
 		}
@@ -459,8 +461,17 @@ function updateComponentDecoding() {
 	const nodeId = selection?.path.sequence[selection.index];
 	const node = state.result?.graph.nodes.find((n) => n.id === nodeId);
 	const container = $("#component-decoding-content");
+	const source = state.componentDecodingSource
+		|| (state.result?.meta.mode === "denoising" ? "counterfactual" : "clean");
+	const selector = $("#component-decoding-source");
+	selector.hidden = !component;
+	for (const button of selector.querySelectorAll("button")) {
+		const selected = button.dataset.value === source;
+		button.classList.toggle("on", selected);
+		button.setAttribute("aria-pressed", String(selected));
+	}
 	ComponentDecoding.render(container, { component, node, meta: state.result?.meta,
-		name: PathExploration.componentName });
+		name: PathExploration.componentName, source });
 	container.scrollTop = 0;
 }
 
@@ -832,7 +843,9 @@ function onHoverNode(n, ev) {
 	n = state.nodes.get(n.id) || n;
 	state.hover = relatedSet(n.id);
 	applyHighlight();
-	const tokens = state.meta ? state.meta.tokens : [];
+	// Use the displayed circuit's mode, not the form for the next experiment.
+	const counterfactual = state.meta?.mode === "denoising";
+	const tokens = (counterfactual ? state.meta?.cf_tokens : state.meta?.tokens) || [];
 	const rowsOut = [`<div class="tt-title">${escapeHtml(nodeLabel(n))}</div>`];
 	if (n.position !== null && n.position !== undefined) {
 		rowsOut.push(`position ${escapeHtml(n.position)} <span class="tt-dim">${escapeHtml(visibleToken(tokens[n.position] ?? ""))}</span>`);
@@ -851,8 +864,9 @@ function onHoverNode(n, ev) {
 	if (n.merged > 1 && state.method !== "acdc") rowsOut.push(`<span class="tt-dim">${escapeHtml(n.merged)} tree nodes merged</span>`);
 	if (n.complete === false) rowsOut.push(`<span class="tt-dim">on a pruned branch (never reached EMB)</span>`);
 	if (n.kind === "mlp" || n.kind === "attn") {
-		const lens = n.component_logit_lens;
+		const lens = counterfactual ? n.component_logit_lens_counterfactual : n.component_logit_lens;
 		rowsOut.push(`<br><div class="tt-title">Component Logit Lens (Top 5 Tokens)</div>`);
+		rowsOut.push(`<span class="tt-dim">${counterfactual ? "Counterfactual Decoding" : "Clean Decoding"}</span>`);
 		if (!lens || lens.available !== true) {
 			rowsOut.push(`<span class="tt-dim">Readout unavailable for this component.</span>`);
 		} else {
@@ -1305,7 +1319,7 @@ function openStream(jobId, job) {
 				break;
 			case "meta":
 				job.meta = {
-					tokens: ev.tokens, n_layers: ev.n_layers,
+					tokens: ev.tokens, cf_tokens: ev.cf_tokens, mode: ev.mode, n_layers: ev.n_layers,
 					n_heads: ev.n_heads, positional: ev.positional,
 					layout: ev.layout || (job.method === "acdc" ? "head" : "position"),
 				};
@@ -1560,6 +1574,7 @@ function parseGraphJSON(text) {
 	const { graph, meta, params } = saved;
 	if (!["tree", "path", "acdc"].includes(meta.method)
 		|| !strings(meta.tokens) || !meta.tokens.length
+		|| (meta.cf_tokens != null && !strings(meta.cf_tokens))
 		|| !Number.isInteger(meta.n_layers) || meta.n_layers < 1
 		|| !Number.isInteger(meta.n_heads) || meta.n_heads < 1 || typeof meta.positional !== "boolean"
 		|| ["strategy", "mode", "metric", "layout"].some((key) => meta[key] != null && typeof meta[key] !== "string")
@@ -1578,9 +1593,9 @@ function parseGraphJSON(text) {
 			|| (node.variants != null && !strings(node.variants))
 			|| (node.kv_positions != null && (!Array.isArray(node.kv_positions)
 				|| !node.kv_positions.every((p) => Number.isInteger(p) && p >= 0)))
-			|| (node.component_logit_lens?.top_tokens != null
-				&& (!Array.isArray(node.component_logit_lens.top_tokens)
-					|| !node.component_logit_lens.top_tokens.every(object)))) {
+			|| ["component_logit_lens", "component_logit_lens_counterfactual"].some((field) =>
+				node[field]?.top_tokens != null
+				&& (!Array.isArray(node[field].top_tokens) || !node[field].top_tokens.every(object)))) {
 			throw new Error("Invalid graph node: check IDs, component coordinates and contributions.");
 		}
 		ids.add(node.id);
@@ -1762,6 +1777,10 @@ function init() {
 		updateStrategyFields();
 	});
 	setupSeg("#mode-seg", (v) => { state.mode = v; updateModeHint(); });
+	setupSeg("#component-decoding-source", (source) => {
+		state.componentDecodingSource = source;
+		updateComponentDecoding();
+	});
 	$("#metric").addEventListener("change", updateModeHint);
 	updateModeHint();
 

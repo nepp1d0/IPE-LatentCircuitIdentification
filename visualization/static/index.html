@@ -222,13 +222,19 @@
 				<section id="component-decoding" class="path-component-section" aria-labelledby="component-decoding-heading">
 					<div class="component-decoding-header">
 						<h3 id="component-decoding-heading">Component Decoding</h3>
-						<div id="component-decoding-info-wrap" class="path-info-wrap">
-							<button id="component-decoding-info" class="path-info-button" type="button" aria-label="About Component Decoding" aria-expanded="false" aria-controls="component-decoding-info-popover" aria-describedby="component-decoding-info-popover">i</button>
-							<div id="component-decoding-info-popover" class="path-info-popover" role="note" hidden>
-								<strong>About Component Decoding</strong>
-								<p>The chart shows the top tokens obtained by projecting the selected component's output into the vocabulary space using a logit lens.</p>
-								<p>For attention heads, the full output at the query position is decoded, rather than the isolated message of the selected path.</p>
-								<p>Token positions are zero-based and include BOS. Token labels refer to the first clean prompt: ␠ indicates a space, ⇥ a tab, and ↵ a newline.</p>
+						<div class="component-decoding-actions">
+							<div id="component-decoding-source" class="seg" role="group" aria-label="Component activation source" hidden>
+								<button type="button" data-value="clean" aria-pressed="true" class="on">Clean</button>
+								<button type="button" data-value="counterfactual" aria-pressed="false">Counterfactual</button>
+							</div>
+							<div id="component-decoding-info-wrap" class="path-info-wrap">
+								<button id="component-decoding-info" class="path-info-button" type="button" aria-label="About Component Decoding" aria-expanded="false" aria-controls="component-decoding-info-popover" aria-describedby="component-decoding-info-popover">i</button>
+								<div id="component-decoding-info-popover" class="path-info-popover" role="note" hidden>
+									<strong>About Component Decoding</strong>
+									<p>The chart projects the component's original clean or counterfactual output through a logit lens, before any patching intervention.</p>
+									<p>For attention heads, the full query-position output is decoded, not the selected path's message. Readouts are not actual patched activations, exact transferred differences, or causal contributions.</p>
+									<p>Positions are zero-based, include BOS and refer to the first prompt of the selected source: ␠ space, ⇥ tab, ↵ newline. Both sources share a probability scale.</p>
+								</div>
 							</div>
 						</div>
 					</div>
