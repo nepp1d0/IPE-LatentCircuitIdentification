@@ -157,6 +157,15 @@ function snapshotGraph(get) {
 }
 
 const pathButtons = (app) => app.get("#path-list").querySelectorAll(".path-select");
+const searchPaths = (app, query) => {
+	app.get("#path-search").value = query;
+	app.get("#path-search").emit("input");
+};
+const commitSearch = (app, query) => {
+	searchPaths(app, query);
+	app.get("#path-search").emit("keydown", { key: "Enter" });
+};
+const filterChips = (app) => app.get("#path-search-chips").querySelectorAll(".path-search-chip");
 const sourceButton = (app, source) => app.get("#component-decoding-source").querySelectorAll("button")
 	.find((button) => button.dataset.value === source);
 
@@ -918,6 +927,968 @@ test("compact cards show tiny signed scores and concise differences without summ
 
 });
 
+describe("Navigator component search", () => {
+	function searchResult(method = "path") {
+		const graph = fixture(method);
+		Object.assign(graph.nodes.find((n) => n.id === "a"), { layer: 9, head: 6 });
+		Object.assign(graph.nodes.find((n) => n.id === "c"), { kind: "attn", layer: 10, head: 7 });
+		Object.assign(graph.nodes.find((n) => n.id === "second-head"), { layer: 11, head: 1 });
+		graph.path_provenance.paths[0].node_ids.splice(3, 0, "second-head");
+		graph.path_provenance.paths[4].node_ids.splice(3, 0, "c"); // Repeated matches still produce one row.
+		graph.edges.push({ source: "b", target: "second-head", count: 1, complete: true },
+			{ source: "second-head", target: "f", count: 1, complete: true });
+		[1, -3, 2, 0, null, null, 2].forEach((score, i) => { graph.path_provenance.paths[i].score = score; });
+		graph.path_provenance.paths.push({ id: "pruned", complete: false, node_ids: ["e0", "a", "c", "f"] });
+		const result = saved(graph, method);
+		Object.assign(result.meta, { n_layers: 12, n_heads: 12 });
+		return result;
+	}
+	function searchApp(method = "path") {
+		const app = appHarness();
+		app.state.savedResults[method] = searchResult(method);
+		app.restoreSavedResult(method);
+		app.onClickNode({ id: "a" });
+		return app;
+	}
+	const ids = (app) => pathButtons(app).map((button) => button.dataset.pathId);
+	const containsNames = (app, id) => app.state.pathEntries.get(id).button.querySelectorAll(".path-contains-tag")
+		.map((tag) => tag.textContent);
+	const containsRows = (app) => app.get("#path-list").querySelectorAll(".path-card-contains").filter((row) => !row.hidden);
+
+	for (const method of ["path", "tree"]) test(`${method}: replacements match their original component and selection drops only incompatible terms`, () => {
+		const app = appHarness(), graph = fixture(method), prefix = `${method}-`;
+		Object.assign(graph.nodes.find((n) => n.id === "a"), { layer: 9, head: 6 });
+		Object.assign(graph.nodes.find((n) => n.id === "b"), { kind: "attn", layer: 11, head: 10 });
+		Object.assign(graph.nodes.find((n) => n.id === "c"), { kind: "attn", layer: 10, head: 7 });
+		graph.path_provenance.paths.push({ id: prefix + "8", complete: true, node_ids: ["e0", "a", "f"] });
+		graph.edges.push({ source: "a", target: "f", complete: true });
+		const result = saved(graph, method);
+		Object.assign(result.meta, { n_layers: 12, n_heads: 12 });
+		app.state.savedResults[method] = result;
+		app.restoreSavedResult(method);
+		app.onClickNode({ id: "a" });
+		const original = JSON.stringify(result);
+		const replacement = () => app.state.pathEntries.get(prefix + "2").summary.children.find((line) => line.dataset.type === "component");
+		for (const query of ["A11H10", "a11h10", " 11h "]) {
+			searchPaths(app, query);
+			assert.deepEqual(ids(app), [1, 2, 3, 4, 5, 6, 7, 8].map((i) => prefix + i));
+			assert.equal(replacement().textContent, "A11H10@1 → A10H7@1");
+			assert.deepEqual(replacement().querySelectorAll("strong").map((n) => n.textContent),
+				[query.trim().toLowerCase() === "11h" ? "11H" : "A11H10"]);
+			assert.match(app.state.pathEntries.get(prefix + "8").summary.textContent, /Removed A11H10/);
+			assert.equal(containsRows(app).length, 0, "typing does not add Contains tags");
+		}
+		commitSearch(app, "A11h10");
+		assert.deepEqual(containsNames(app, prefix + "1"), ["A11H10"]);
+		assert.deepEqual(containsNames(app, prefix + "2"), [], "the replaced component is absent from the actual alternative");
+		assert.deepEqual(containsNames(app, prefix + "8"), [], "the explicitly removed component is also absent");
+		app.get("#path-search-clear").emit("click");
+		searchPaths(app, "10h7");
+		assert.deepEqual(ids(app), [2, 5, 7].map((i) => prefix + i),
+			"without a reference match, the added right-hand component qualifies only by actual membership");
+		assert.deepEqual(replacement().querySelectorAll("strong").map((n) => n.textContent), ["10H7"]);
+		searchPaths(app, "A99H99");
+		assert.deepEqual(ids(app), [], "components absent from both sides do not match");
+		app.get("#path-search-clear").emit("click");
+		commitSearch(app, "A11h10");
+		commitSearch(app, "a9h");
+		searchPaths(app, "10H7");
+		assert.deepEqual(ids(app), [2, 5, 7].map((i) => prefix + i), "each AND term can match membership or the replacement's left side");
+		assert.deepEqual(replacement().querySelectorAll("strong").map((n) => n.textContent), ["A11H10", "10H7"]);
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A9H6"]);
+		app.get("#path-search").emit("keydown", { key: "Enter" });
+		searchPaths(app, "A1");
+		assert.deepEqual(replacement().querySelectorAll("strong").map((n) => n.textContent), ["A11H10", "A10H7"]);
+		assert.equal(replacement().querySelectorAll("strong").every((n) => n.children.length === 0), true);
+		app.get("#path-sort").children[2].emit("click");
+		app.get("#path-list").scrollTop = 100;
+		app.state.pathEntries.get(prefix + "2").button.emit("click");
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), ["a9h", "10H7"]);
+		assert.equal(app.get("#path-search").value, "A1", "a partial query still matching the added component is preserved");
+		assert.equal(app.state.pathExplorer.selectedId, prefix + "2");
+		assert.equal(app.state.pathEntries.get(prefix + "2").summary.textContent, "Selected reference");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A9H6", "A10H7"]);
+		assert.equal(app.get("#path-list").scrollTop, 100);
+		assert.equal(app.state.pathExplorer.sortOrder, "absolute");
+		assert.equal(app.get("#path-search-count").textContent, "8 / 8 paths");
+		app.get("#path-search-clear").emit("click");
+		searchPaths(app, "A11H10");
+		assert.deepEqual([...ids(app)].sort(), [1, 3, 4, 6].map((i) => prefix + i),
+			"after the reference changes, an absent reference component again matches only actual members");
+		searchPaths(app, "10h7");
+		app.state.pathEntries.get(prefix + "1").button.emit("click");
+		assert.equal(app.get("#path-search").value, "", "replacement-only temporary text is removed on list selection");
+		assert.equal(app.get("#path-search-count").textContent, "8 / 8 paths");
+		assert.equal(app.state.pathEntries.get(prefix + "1").summary.textContent, "Selected reference");
+		assert.equal(JSON.stringify(result), original);
+	});
+
+	for (const method of ["path", "tree"]) test(`${method}: list selection removes only filters incompatible with actual membership`, () => {
+		for (const { filters, input, kept, live, matching } of [
+			{ filters: ["11h"], input: "", kept: [], live: "", matching: [1, 2, 3, 4, 5, 6, 7] },
+			{ filters: ["a9H", "A11H1"], input: "", kept: ["a9H"], live: "", matching: [1, 2, 3, 4, 5, 6, 7] },
+			{ filters: ["A11H1", "mLp0"], input: "", kept: [], live: "", matching: [1, 2, 3, 4, 5, 6, 7] },
+			{ filters: ["A11H1", "mLp0"], input: "10h", kept: [], live: "10h", matching: [1, 2, 3, 4, 5, 6, 7] },
+			{ filters: ["A9H6"], input: " A11h1 ", kept: ["A9H6"], live: "", matching: [1, 2, 3, 4, 5, 6, 7] },
+			{ filters: [], input: "11h", kept: [], live: "", matching: [1, 2, 3, 4, 5, 6, 7] },
+			{ filters: ["a1"], input: "", kept: ["a1"], live: "", matching: [1, 2, 3, 4, 5, 6, 7] },
+			{ filters: ["A11H1"], input: "  a1 ", kept: [], live: "  a1 ", matching: [1, 2, 3, 4, 5, 6, 7] },
+		]) {
+			const app = searchApp(method), prefix = `${method}-`, search = app.get("#path-search");
+			const original = JSON.stringify(app.state.savedResults[method]);
+			app.get("#path-sort").children[2].emit("click");
+			for (const filter of filters) commitSearch(app, filter);
+			searchPaths(app, input);
+			app.state.pathEntries.get(prefix + "2").button.emit("click");
+			assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), kept, JSON.stringify({ filters, input }));
+			assert.equal(search.value, live);
+			const entry = app.state.pathEntries.get(prefix + "2");
+			assert.equal(entry.button.attrs["aria-pressed"], "true");
+			assert.equal(entry.summary.textContent, "Selected reference");
+			assert.equal(app.state.pathExplorer.selectedId, prefix + "2");
+			assert.equal(app.state.pathExplorer.nodeId, "a");
+			assert.equal(app.state.pathExplorer.sortOrder, "absolute");
+			assert.deepEqual([...ids(app)].sort(), matching.map((i) => prefix + i));
+			assert.equal(app.get("#path-search-count").textContent, `${matching.length} / 7 paths`);
+			assert.equal(app.get("#path-search-empty").hidden, true);
+			const terms = [...kept, live].map((term) => term.trim().toLowerCase()).filter(Boolean);
+			assert.deepEqual(containsNames(app, prefix + "2"), ["EMB", "A9H6", "A10H7", "FINAL"]
+				.filter((name) => terms.some((term) => name.toLowerCase().includes(term))));
+			if (!terms.length) {
+				assert.equal(search.placeholder, "Search component (e.g. A10H7)");
+				assert.equal(app.get("#path-search-clear").disabled, true);
+				assert.equal(containsRows(app).length, 0);
+				assert.ok([...app.state.pathEntries.values()].every((entry) => entry.summary.querySelectorAll("strong").length === 0));
+			}
+			assert.equal(JSON.stringify(app.state.savedResults[method]), original);
+		}
+	});
+
+	test("automatic filter removal is limited to list selection, not graph selection or ordinary updates", () => {
+		const app = searchApp();
+		commitSearch(app, "A11H1");
+		searchPaths(app, "MLP0");
+		app.get("#path-sort").children[2].emit("click");
+		app.render();
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), ["A11H1"]);
+		assert.equal(app.get("#path-search").value, "MLP0");
+		app.get("#grid").querySelectorAll(".path-hit").find((path) => path.dataset.pathId === "path-2").emit("click");
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), ["A11H1"]);
+		assert.equal(app.get("#path-search").value, "MLP0");
+		assert.equal(app.state.pathExplorer.selectedId, "path-2");
+		assert.deepEqual(ids(app), ["path-1"], "graph selection preserves the original reference-dependent filters");
+	});
+
+	test("position and Q/KV changes preserve compatible chips and temporary text", () => {
+		const app = appHarness(), graph = occurrenceFixture();
+		Object.assign(graph.path_provenance.occurrences.find((n) => n.id === "path-3-occ-1"),
+			{ variant: "KV", kv_position: 0, position: 0 });
+		app.state.savedResults.path = saved(graph);
+		app.restoreSavedResult("path");
+		app.onClickNode({ id: "a" });
+		commitSearch(app, "a0h");
+		commitSearch(app, "MLP0");
+		searchPaths(app, "H0");
+		const before = ids(app), summary = app.state.pathEntries.get("path-3").summary.textContent;
+		assert.match(summary, /Q → KV/);
+		assert.match(summary, /1 → 0/);
+		app.state.pathEntries.get("path-3").button.emit("click");
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), ["a0h", "MLP0"]);
+		assert.equal(app.get("#path-search").value, "H0");
+		assert.deepEqual(ids(app), before);
+		assert.equal(app.state.pathEntries.get("path-3").summary.textContent, "Selected reference");
+	});
+
+	for (const [filter, id] of [["", "path-7"], ["A9H6", "path-7"], ["A10H7", "path-5"], ["A11H1", "path-7"]]) test(`path selection preserves the row's visual offset as descriptions or results change (${filter || "no search"})`, () => {
+		const app = searchApp(), list = app.get("#path-list");
+		if (filter) commitSearch(app, filter);
+		app.get("#path-sort").children[2].emit("click");
+		const order = filter === "A10H7" ? ["path-2", "path-3", "path-7", "path-1", "path-4", "path-5", "path-6"] : ids(app);
+		const originalRow = app.state.pathEntries.get(id).row;
+		list.scrollTop = 300;
+		const selected = () => app.state.pathEntries.get(id)?.button.attrs["aria-pressed"] === "true";
+		list.getBoundingClientRect = () => ({ top: selected() ? 100 : 80 });
+		const bounds = () => ({ top: list.getBoundingClientRect().top
+			+ (selected() ? 470 : 350) - list.scrollTop });
+		originalRow.getBoundingClientRect = bounds;
+		// Filtered selection rebuilds the rows; simulate their new layout as well.
+		const createElement = app.document.createElement;
+		app.document.createElement = (tag) => {
+			const node = createElement(tag), measure = node.getBoundingClientRect.bind(node);
+			node.getBoundingClientRect = () => node.classList.contains("path-entry") && node.dataset.pathId === id ? bounds() : measure();
+			return node;
+		};
+		const offset = originalRow.getBoundingClientRect().top - list.getBoundingClientRect().top;
+		app.state.pathEntries.get(id).button.emit("click");
+		const entry = app.state.pathEntries.get(id);
+		assert.equal(entry.row.getBoundingClientRect().top - list.getBoundingClientRect().top, offset,
+			"compensate for changed entry heights rather than restoring only the old scrollTop");
+		assert.equal(list.scrollTop, 420);
+		assert.equal(entry.button.attrs["aria-pressed"], "true");
+		assert.equal(entry.summary.textContent, "Selected reference");
+		assert.deepEqual(ids(app), order);
+		assert.equal(app.state.pathExplorer.sortOrder, "absolute");
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), filter && filter !== "A11H1" ? [filter] : []);
+		assert.equal(Boolean(entry.button.scrolledIntoView), false, "navigator selection does not use automatic scrolling");
+		assert.equal(entry.row === originalRow, !filter, "only active search rebuilds the list");
+	});
+
+	for (const method of ["path", "tree"]) test(`${method}: Enter preserves list scroll, reference and presentation for initial and additional filters`, () => {
+		const app = searchApp(method), input = app.get("#path-search"), list = app.get("#path-list");
+		app.get("#path-sort").children[2].emit("click");
+		const presentation = () => ids(app).map((id) => {
+			const entry = app.state.pathEntries.get(id);
+			return [id, entry.summary.textContent, entry.summary.querySelectorAll("strong").map((node) => node.textContent),
+				containsNames(app, id), entry.contains.hidden];
+		});
+		for (const [index, term] of ["a9h", "em", " A9H ", ""].entries()) {
+			searchPaths(app, term);
+			pathButtons(app).find((button) => button.dataset.pathId === `${method}-7`).emit("click");
+			input.focus();
+			list.scrollTop = 240;
+			const before = presentation(), diagram = [...app.get("#selected-path-diagram").children];
+			const filters = [...app.state.pathSearchFilters];
+			const filter = term.trim();
+			if (filter && !filters.some((term) => term.toLowerCase() === filter.toLowerCase())) filters.push(filter);
+			input.emit("keydown", { key: "Enter" });
+			assert.equal(list.scrollTop, 240, `confirmation ${index + 1} must not reset scroll`);
+			assert.equal(app.state.pathExplorer.selectedId, `${method}-7`);
+			assert.equal(app.state.pathExplorer.sortOrder, "absolute");
+			assert.deepEqual(presentation(), before, "matching rows, highlighting and existing Contains tags are unchanged");
+			assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), filters);
+			assert.equal(input.value, "");
+			assert.equal(app.document.activeElement, input);
+			assert.deepEqual(app.get("#selected-path-diagram").children, diagram, "confirmation does not reselect the reference");
+		}
+	});
+
+	test("Enter preserves list scroll when the selected reference is outside the matching results", () => {
+		const app = searchApp(), list = app.get("#path-list");
+		searchPaths(app, "A10H7");
+		const matches = ids(app);
+		assert.equal(app.state.pathEntries.has("path-1"), false);
+		list.scrollTop = 140;
+		app.get("#path-search").emit("keydown", { key: "Enter" });
+		assert.equal(list.scrollTop, 140, "fall back to the existing scroll offset when there is no visible reference row");
+		assert.equal(app.state.pathExplorer.selectedId, "path-1");
+		assert.deepEqual(ids(app), matches);
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), ["A10H7"]);
+	});
+
+	for (const method of ["path", "tree"]) test(`${method}: removal-only results highlight the query without claiming Contains membership`, () => {
+		const app = searchApp(method), prefix = `${method}-`, input = app.get("#path-search");
+		searchPaths(app, "11h");
+		assert.equal(ids(app).length, 7, "the reference contains A11H1, so its explicit removals also match");
+		assert.equal(containsRows(app).length, 0, "typing does not create Contains tags");
+		const removedLine = app.state.pathEntries.get(prefix + "3").summary.children.find((line) => line.dataset.type === "removed");
+		assert.equal(removedLine.textContent, "Removed A11H1@1");
+		assert.deepEqual(removedLine.querySelectorAll("strong").map((node) => node.textContent), ["11H"]);
+		input.emit("keydown", { key: "Enter" });
+		assert.equal(ids(app).length, 7, "Enter preserves removal-based results");
+		assert.deepEqual(containsNames(app, prefix + "1"), ["A11H1"]);
+		for (const id of ids(app).filter((id) => id !== prefix + "1")) {
+			assert.deepEqual(containsNames(app, id), [], "absent components never produce a Contains tag");
+		}
+		commitSearch(app, "mLp");
+		searchPaths(app, "10h");
+		assert.deepEqual(ids(app), [2, 5, 7].map((i) => prefix + i),
+			"two removals plus actual membership can independently satisfy three AND filters");
+		assert.deepEqual(containsNames(app, prefix + "2"), []);
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "2").emit("click");
+		assert.deepEqual(ids(app), [1, 2, 3, 4, 5, 6, 7].map((i) => prefix + i),
+			"the new reference drops incompatible chips and recomputes removal eligibility for the remaining query");
+		assert.equal(app.get("#path-search-count").textContent, "7 / 7 paths");
+		assert.equal(input.value, "10h");
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), []);
+		assert.equal(app.state.pathExplorer.selectedId, prefix + "2");
+		assert.equal(app.state.pathEntries.get(prefix + "2").button.attrs["aria-pressed"], "true");
+		assert.deepEqual(containsNames(app, prefix + "1"), [], "Added operations cover actual members; Removed A10H7 is absent");
+		assert.ok(app.state.pathEntries.get(prefix + "1").summary.children
+			.some((line) => line.dataset.type === "removed" && line.querySelectorAll("strong")[0]?.textContent === "10H"));
+		app.render();
+		app.get("#grid").querySelectorAll(".path-hit").find((path) => path.dataset.pathId === prefix + "1").emit("click");
+		assert.deepEqual(ids(app), [2, 5, 7].map((i) => prefix + i), "graph path selection also refreshes the filtered alternatives");
+		assert.equal(input.value, "10h");
+		assert.equal(filterChips(app).length, 0);
+		assert.equal(app.get("#path-list").querySelectorAll(".path-card-route").length, 0);
+		assert.deepEqual(app.requests, []);
+	});
+
+	test("anchor names cannot qualify by removal, including partial queries that also match non-anchor components", () => {
+		const app = appHarness(), result = searchResult(), graph = result.graph;
+		graph.path_provenance.paths.push({ id: "without-anchor", complete: true, node_ids: ["e0", "b", "f"] });
+		graph.path_provenance.paths.push({ id: "replaced-anchor", complete: true, node_ids: ["e0", "c", "b", "second-head", "f"] });
+		graph.edges.push({ source: "e0", target: "b", count: 1, complete: true },
+			{ source: "e0", target: "c", count: 1, complete: true }, { source: "c", target: "b", count: 1, complete: true });
+		app.state.savedResults.path = result;
+		app.restoreSavedResult("path");
+		app.onClickNode({ id: "a" });
+		const explorer = app.state.pathExplorer;
+		// Isolate the search guard from the normal context eligibility, which already excludes this candidate.
+		explorer.listedPaths = () => [...explorer.index.paths.values()];
+		const comparison = P.comparePaths(explorer.index.paths.get("path-1"), explorer.index.paths.get("without-anchor"));
+		assert.deepEqual(comparison.differences.filter((diff) => diff.type === "removed").map((diff) => P.componentName(diff.component)),
+			["A11H1", "A9H6"]);
+		const replacement = P.comparePaths(explorer.index.paths.get("path-1"), explorer.index.paths.get("replaced-anchor"))
+			.differences.find((diff) => diff.type === "component");
+		assert.equal(P.componentName(replacement.component), "A9H6");
+		for (const term of ["A9H6", "a9h", "9"]) {
+			searchPaths(app, term);
+			assert.equal(ids(app).includes("without-anchor"), false, "an anchor removal cannot rescue absent membership");
+			assert.equal(ids(app).includes("replaced-anchor"), false, "an anchor replacement cannot rescue absent membership");
+			assert.equal(ids(app).length, 7);
+		}
+		searchPaths(app, "h");
+		assert.equal(ids(app).includes("without-anchor"), true, "the same partial query can still match a non-anchor removal");
+		assert.deepEqual(containsNames(app, "without-anchor"), []);
+		commitSearch(app, "A11H1");
+		assert.equal(ids(app).includes("without-anchor"), true);
+		assert.deepEqual(containsNames(app, "without-anchor"), []);
+	});
+
+	for (const method of ["path", "tree"]) test(`${method}: selecting a path enables temporary Contains matches until the input is edited`, () => {
+		const app = searchApp(method), prefix = `${method}-`, input = app.get("#path-search");
+		searchPaths(app, "A10H7");
+		assert.deepEqual(ids(app), [2, 5, 7].map((i) => prefix + i));
+		assert.equal(containsRows(app).length, 0);
+		app.get("#path-sort").children[1].emit("click");
+		app.render();
+		assert.equal(containsRows(app).length, 0, "sorting and ordinary renders do not promote live text");
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "2").emit("click");
+		assert.equal(input.value, "A10H7");
+		assert.equal(filterChips(app).length, 0);
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A10H7"]);
+		assert.deepEqual(containsNames(app, prefix + "7"), ["A10H7"], "alternatives are recomputed against the new reference");
+		assert.deepEqual(containsNames(app, prefix + "5"), [], "an Added description still avoids a redundant tag");
+		app.get("#path-sort").children[2].emit("click");
+		app.render();
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A10H7"], "sorting retains the selected live query");
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "5").emit("click");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A10H7"], "a removed occurrence does not hide a remaining component");
+		assert.equal(ids(app).length, 7, "the repeated-head reference also exposes explicit removal-only alternatives");
+		assert.deepEqual(containsNames(app, prefix + "1"), [], "removal-only matches never acquire Contains tags");
+		searchPaths(app, "A9H6");
+		assert.equal(pathButtons(app).length, 7);
+		assert.equal(containsRows(app).length, 0, "editing removes previous live tags without promoting the new text");
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "1").emit("click");
+		assert.ok([...app.state.pathEntries.keys()].every((id) => containsNames(app, id).includes("A9H6")));
+		searchPaths(app, "");
+		assert.equal(containsRows(app).length, 0);
+
+		commitSearch(app, "A10H7");
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "2").emit("click");
+		searchPaths(app, "a9h");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A10H7"], "confirmed tags remain while live text is edited");
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "2").emit("click");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A9H6", "A10H7"]);
+		assert.equal(input.value, "a9h");
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), ["A10H7"]);
+		filterChips(app)[0].querySelectorAll("button")[0].emit("click");
+		assert.equal(input.value, "a9h");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A9H6"]);
+		app.get("#path-search-clear").emit("click");
+		assert.equal(containsRows(app).length, 0);
+		assert.equal(input.value, "");
+		assert.ok([...app.state.pathEntries.values()].every((entry) => entry.summary.querySelectorAll("strong").length === 0));
+	});
+
+	test("focused empty-input Backspace removes the last chip and updates results without changing the circuit", () => {
+		const app = searchApp(), input = app.get("#path-search");
+		app.render();
+		const geometry = snapshotGraph(app.get), lanes = laneSnapshot(app.get("#grid"));
+		app.get("#path-sort").children[2].emit("click");
+		input.focus();
+		for (const filter of ["A9H6", "A10H7", "MLP0", "missing-component"]) commitSearch(app, filter);
+		assert.equal(pathButtons(app).length, 0);
+		for (const [remaining, count] of [[3, 3], [2, 3], [1, 7], [0, 7]]) {
+			let prevented = false;
+			input.emit("keydown", { key: "Backspace", preventDefault() { prevented = true; } });
+			assert.equal(prevented, true);
+			assert.equal(filterChips(app).length, remaining);
+			assert.equal(pathButtons(app).length, count);
+			assert.equal(app.get("#path-search-count").textContent, `${count} / 7 paths`);
+			assert.equal(app.document.activeElement, input);
+			assert.equal(app.state.pathExplorer.selectedId, "path-1");
+			assert.equal(app.state.pathExplorer.sortOrder, "absolute");
+			if (remaining === 2) {
+				assert.deepEqual(ids(app), ["path-2", "path-7", "path-5"]);
+				assert.deepEqual(containsNames(app, "path-2"), ["A9H6"]);
+				assert.ok(app.state.pathEntries.get("path-2").summary.querySelectorAll("strong").some((node) => node.textContent === "A10H7"));
+			} else if (remaining === 1) {
+				assert.ok([...app.state.pathEntries.keys()].every((id) => containsNames(app, id).includes("A9H6")));
+			}
+		}
+		assert.equal(input.placeholder, "Search component (e.g. A10H7)");
+		assert.equal(app.get("#path-search-clear").disabled, true);
+		assert.equal(containsRows(app).length, 0);
+		assert.ok([...app.state.pathEntries.values()].every((entry) => entry.summary.querySelectorAll("strong").length === 0));
+		let prevented = false;
+		input.emit("keydown", { key: "Backspace", preventDefault() { prevented = true; } });
+		assert.equal(prevented, false, "an empty chip list leaves normal Backspace behaviour alone");
+		app.render();
+		assert.deepEqual(snapshotGraph(app.get), geometry);
+		assert.deepEqual(laneSnapshot(app.get("#grid")), lanes);
+	});
+
+	test("Backspace with text, during composition, or outside the search input does not remove chips", () => {
+		const app = searchApp(), input = app.get("#path-search");
+		commitSearch(app, "A9H6");
+		input.focus();
+		for (const text of ["A10H7", " "]) {
+			searchPaths(app, text);
+			let prevented = false;
+			input.emit("keydown", { key: "Backspace", preventDefault() { prevented = true; } });
+			assert.equal(prevented, false);
+			assert.equal(filterChips(app).length, 1);
+			assert.equal(input.value, text, "the native input, not the chip handler, handles text deletion");
+		}
+		searchPaths(app, "");
+		let prevented = false;
+		input.emit("keydown", { key: "Backspace", isComposing: true, preventDefault() { prevented = true; } });
+		assert.equal(prevented, false);
+		assert.equal(filterChips(app).length, 1);
+		app.get("#path-sort-toggle").focus();
+		app.document.emit("keydown", { key: "Backspace" });
+		input.emit("keydown", { key: "Backspace", preventDefault() { prevented = true; } });
+		assert.equal(prevented, false);
+		assert.equal(filterChips(app).length, 1);
+		assert.equal(app.document.activeElement, app.get("#path-sort-toggle"));
+	});
+
+	for (const method of ["path", "tree"]) test(`${method}: circuit-component changes reset search, but path selection and rendering preserve it`, () => {
+		const app = searchApp(method), prefix = `${method}-`, input = app.get("#path-search");
+		commitSearch(app, "A10H7");
+		searchPaths(app, "A9H6");
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "2").emit("click");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A9H6", "A10H7"]);
+		app.get("#path-sort").children[2].emit("click");
+		app.state.view = { x: 65, y: -25, k: 1.3 };
+		app.render();
+		app.get("#grid").querySelectorAll(".path-hit").find((path) => path.dataset.pathId === prefix + "7").emit("click");
+		app.render();
+		assert.equal(input.value, "A9H6");
+		assert.equal(filterChips(app).length, 1);
+		assert.equal(app.state.pathExplorer.selectedId, prefix + "7");
+		const view = JSON.stringify(app.state.view);
+		app.get("#grid").querySelectorAll(".chip").find((node) => node.dataset.id === "b").emit("click");
+		assert.equal(app.state.pathExplorer.nodeId, "b");
+		assert.equal(input.value, "");
+		assert.equal(filterChips(app).length, 0);
+		assert.equal(input.placeholder, "Search component (e.g. A10H7)");
+		assert.equal(app.get("#path-search-count").textContent, "4 / 4 paths");
+		assert.deepEqual([...ids(app)].sort(), [1, 3, 4, 6].map((i) => prefix + i));
+		assert.equal(containsRows(app).length, 0);
+		assert.ok([...app.state.pathEntries.values()].every((entry) => entry.summary.querySelectorAll("strong").length === 0));
+		assert.equal(app.state.pathExplorer.sortOrder, "absolute");
+		assert.equal(JSON.stringify(app.state.view), view);
+		commitSearch(app, "MLP0");
+		searchPaths(app, "A9H");
+		app.render();
+		app.get("#grid").querySelectorAll(".chip").find((node) => node.dataset.id === "b").emit("click");
+		assert.equal(input.value, "A9H", "clicking the same exploration component does not clear the search");
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), ["MLP0"]);
+	});
+
+	test("membership and Contains ignore a Removed occurrence when the head remains at another token position", () => {
+		const app = appHarness(), result = searchResult(), graph = result.graph;
+		graph.nodes.push({ ...graph.nodes.find((node) => node.id === "c"), id: "c0", position: 0 });
+		graph.path_provenance.paths[4].node_ids[3] = "c0";
+		graph.edges.push({ source: "c", target: "c0", count: 1, complete: true },
+			{ source: "c0", target: "f", count: 1, complete: true });
+		app.state.savedResults.path = result;
+		app.restoreSavedResult("path");
+		app.onClickNode({ id: "a" });
+		searchPaths(app, "A10H7");
+		assert.deepEqual(ids(app), ["path-2", "path-5", "path-7"]);
+		pathButtons(app).find((button) => button.dataset.pathId === "path-5").emit("click");
+		assert.match(app.state.pathEntries.get("path-2").summary.textContent, /Removed A10H7@0/);
+		assert.deepEqual(containsNames(app, "path-2"), ["A10H7"], "A10H7@1 still belongs to the alternative");
+		searchPaths(app, "");
+		assert.match(app.state.pathEntries.get("path-1").summary.textContent, /Removed A10H7/);
+		searchPaths(app, "A10H7");
+		assert.equal(ids(app).length, 7, "explicit removals qualify even without actual membership");
+		assert.deepEqual(containsNames(app, "path-1"), [], "Removed-only membership never produces a Contains tag");
+		pathButtons(app).find((button) => button.dataset.pathId === "path-2").emit("click");
+		assert.deepEqual(ids(app), ["path-1", "path-2", "path-3", "path-4", "path-5", "path-6", "path-7"],
+			"single component replacements also qualify by their original component");
+		assert.equal(app.get("#path-search").value, "A10H7", "a remaining occurrence preserves the temporary filter");
+		assert.deepEqual(containsNames(app, "path-2"), ["A10H7"]);
+		assert.match(app.state.pathEntries.get("path-5").summary.textContent, /Added A10H7@0/);
+		assert.deepEqual(containsNames(app, "path-5"), [], "the remaining Added occurrence already represents the component");
+	});
+
+	for (const method of ["path", "tree"]) test(`${method}: Contains complements the current descriptions and follows reference changes`, () => {
+		const app = searchApp(method), prefix = `${method}-`;
+		const original = JSON.stringify(app.state.savedResults[method]);
+		const descriptions = new Map([...app.state.pathEntries].map(([id, entry]) => [id, entry.summary.textContent]));
+		assert.equal(containsRows(app).length, 0);
+		searchPaths(app, "a1");
+		assert.deepEqual(ids(app), [1, 2, 3, 4, 5, 6, 7].map((i) => prefix + i));
+		assert.equal(containsRows(app).length, 0);
+		assert.ok(app.state.pathEntries.get(prefix + "2").summary.querySelectorAll("strong").some((node) => node.textContent === "A1"));
+		app.get("#path-search").emit("keydown", { key: "Enter" });
+		assert.deepEqual(containsNames(app, prefix + "1"), ["A11H1"]);
+		assert.deepEqual(containsNames(app, prefix + "2"), [], "Added A10H7 is already visible; removed A11H1 is not in this path");
+		assert.deepEqual(containsNames(app, prefix + "5"), [], "repeated Added descriptions need no duplicate tags");
+		for (const [id, entry] of app.state.pathEntries) {
+			const contains = entry.button.children[1];
+			assert.equal(entry.button.children[0].classList.contains("path-card-heading"), true);
+			assert.equal(contains.classList.contains("path-card-contains"), true);
+			assert.equal(contains.hidden, containsNames(app, id).length === 0);
+			if (!contains.hidden) assert.equal(contains.children[0].textContent, "Contains:");
+			assert.equal(entry.button.children[2], entry.summary);
+			assert.equal(entry.summary.textContent, descriptions.get(id));
+			for (const tag of contains.querySelectorAll(".path-contains-tag")) {
+				assert.equal(tag.tag, "span");
+				assert.equal(tag.getAttribute("tabindex"), undefined);
+				assert.equal(tag.querySelectorAll("button").length, 0);
+				assert.deepEqual(tag.events, {});
+			}
+		}
+		commitSearch(app, "EMB");
+		commitSearch(app, "a9h6");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A9H6"]);
+		assert.deepEqual(containsNames(app, prefix + "5"), ["EMB", "A9H6"]);
+		assert.doesNotMatch(app.state.pathEntries.get(prefix + "2").summary.textContent, /A9H6/);
+		assert.match(app.state.pathEntries.get(prefix + "2").summary.textContent, /Added A10H7/);
+		searchPaths(app, "FINAL");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A9H6"], "unconfirmed text does not add tags");
+		app.get("#path-search").emit("keydown", { key: "Enter" });
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A9H6", "FINAL"]);
+		app.get("#path-sort").children[2].emit("click");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["A9H6", "FINAL"]);
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "2").emit("click");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["EMB", "A9H6", "A10H7", "FINAL"]);
+		assert.equal(app.get("#path-search-chips").children.length, 4, "selecting a reference preserves confirmed chips");
+		assert.deepEqual(containsNames(app, prefix + "1"), ["A9H6", "FINAL"], "Added A11H1 replaces its former reference tag");
+		assert.deepEqual(containsNames(app, prefix + "7"), ["A9H6", "A10H7", "FINAL"],
+			"an alternative's now-shared A10H7 needs a tag after the reference changes");
+		filterChips(app)[0].querySelectorAll("button")[0].emit("click");
+		assert.deepEqual(containsNames(app, prefix + "2"), ["EMB", "A9H6", "FINAL"]);
+		assert.equal(pathButtons(app).length, 7);
+		app.get("#path-search-clear").emit("click");
+		assert.equal(containsRows(app).length, 0);
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "1").emit("click");
+		commitSearch(app, "a");
+		assert.deepEqual(containsNames(app, prefix + "1"), ["A9H6", "A11H1", "FINAL"],
+			"one partial filter includes every matching component, not just its first match");
+		assert.equal(JSON.stringify(app.state.savedResults[method]), original);
+	});
+
+	test("Removed occurrences and the left side of replacements cannot suppress Contains tags", () => {
+		const app = searchApp();
+		commitSearch(app, "A10H7");
+		pathButtons(app).find((button) => button.dataset.pathId === "path-5").emit("click");
+		assert.match(app.state.pathEntries.get("path-2").summary.textContent, /Removed A10H7/);
+		assert.deepEqual(containsNames(app, "path-2"), ["A10H7"], "one occurrence remains despite the Removed description");
+		assert.deepEqual(containsNames(app, "path-5"), ["A10H7"], "the selected path deduplicates repeated occurrences");
+		pathButtons(app).find((button) => button.dataset.pathId === "path-2").emit("click");
+		assert.match(app.state.pathEntries.get("path-5").summary.textContent, /Added A10H7/);
+		assert.deepEqual(containsNames(app, "path-5"), []);
+		assert.equal(app.state.pathEntries.get("path-5").contains.hidden, true);
+
+		const replacement = appHarness(), graph = fixture();
+		graph.path_provenance.paths = graph.path_provenance.paths.slice(0, 2);
+		graph.path_provenance.paths[0].node_ids = ["e0", "b", "b", "a", "f"];
+		graph.path_provenance.paths[1].node_ids = ["e0", "b", "c", "a", "f"];
+		for (const path of graph.path_provenance.paths) for (let i = 1; i < path.node_ids.length; i++) {
+			graph.edges.push({ source: path.node_ids[i - 1], target: path.node_ids[i], complete: true });
+		}
+		replacement.state.savedResults.path = saved(graph);
+		replacement.restoreSavedResult("path");
+		replacement.onClickNode({ id: "a" });
+		commitSearch(replacement, "MLP");
+		assert.match(replacement.state.pathEntries.get("path-2").summary.textContent, /MLP0@1 → MLP1@1/);
+		assert.deepEqual(containsNames(replacement, "path-2"), ["MLP0"], "only the right-hand MLP1 is represented as belonging to this path");
+		pathButtons(replacement)[1].emit("click");
+		assert.deepEqual(containsNames(replacement, "path-2"), ["MLP0", "MLP1"]);
+		assert.deepEqual(containsNames(replacement, "path-1"), [], "the replacement's right-hand MLP0 now represents the alternative");
+	});
+
+	test("typing highlights just matching substrings and merges overlapping chip/input matches without nesting", () => {
+		const app = appHarness(), result = searchResult();
+		Object.assign(result.graph.nodes.find((node) => node.id === "a"), { layer: 0, head: 0 });
+		Object.assign(result.graph.nodes.find((node) => node.id === "c"), { layer: 9, head: 6, position: 14, variant: "Q" });
+		app.state.savedResults.path = result;
+		app.restoreSavedResult("path");
+		app.onClickNode({ id: "a" });
+		const line = () => app.state.pathEntries.get("path-2").summary.children.find((node) => node.dataset.type === "added");
+		const bold = () => line().querySelectorAll("strong").map((node) => node.textContent);
+		assert.equal(line().textContent, "Added A9H6@14 (Q)");
+		for (const [query, expected] of [["a9", "A9"], ["A9h", "A9H"], ["a9h6", "A9H6"]]) {
+			searchPaths(app, query);
+			assert.deepEqual(bold(), [expected]);
+			assert.equal(line().textContent, "Added A9H6@14 (Q)");
+			assert.equal(containsRows(app).length, 0);
+		}
+		searchPaths(app, "a9");
+		const before = ids(app);
+		app.get("#path-search").emit("keydown", { key: "Enter" });
+		assert.deepEqual(ids(app), before);
+		assert.deepEqual(bold(), ["A9"]);
+		searchPaths(app, "6");
+		assert.deepEqual(bold(), ["A9", "6"], "disjoint matching substrings are highlighted separately");
+		searchPaths(app, "9H");
+		assert.deepEqual(bold(), ["A9H"], "overlapping filters merge into a single bold run");
+		app.get("#path-search").emit("keydown", { key: "Enter" });
+		assert.deepEqual(bold(), ["A9H"]);
+		searchPaths(app, "h6");
+		assert.deepEqual(bold(), ["A9H6"]);
+		app.get("#path-search").emit("keydown", { key: "Enter" });
+		assert.deepEqual(bold(), ["A9H6"]);
+		assert.ok(line().querySelectorAll("strong").every((node) => node.children.length === 0));
+		filterChips(app)[1].querySelectorAll("button")[0].emit("click");
+		assert.deepEqual(bold(), ["A9H6"]);
+		filterChips(app)[0].querySelectorAll("button")[0].emit("click");
+		assert.deepEqual(bold(), ["H6"]);
+		assert.equal(line().textContent, "Added A9H6@14 (Q)");
+		app.get("#path-search-clear").emit("click");
+		assert.deepEqual(bold(), []);
+		assert.equal(line().textContent, "Added A9H6@14 (Q)");
+	});
+
+	for (const method of ["path", "tree"]) test(`${method}: chips and live text use order-independent, case-insensitive partial AND matching`, () => {
+		const app = searchApp(method), input = app.get("#path-search");
+		input.focus();
+		for (const filters of [["  a9H6  ", "11h", "mLp"], ["MLP", "11H", "A9h6"]]) {
+			for (const filter of filters) {
+				searchPaths(app, filter);
+				const before = ids(app);
+				let prevented = false;
+				input.emit("keydown", { key: "Enter", preventDefault() { prevented = true; } });
+				assert.equal(prevented, true);
+				assert.deepEqual(ids(app), before, "committing a live filter does not change results");
+				assert.equal(input.value, "");
+				assert.equal(input.placeholder, "Add component...");
+				assert.equal(app.document.activeElement, input);
+				assert.equal(app.get("#path-search-clear").disabled, false);
+			}
+			assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), filters.map((filter) => filter.trim()));
+			assert.deepEqual(ids(app), [1, 2, 3, 4, 5, 6, 7].map((i) => `${method}-${i}`));
+			assert.equal(app.get("#path-search-count").textContent, "7 / 7 paths");
+			assert.equal(app.state.pathEntries.get(`${method}-1`).summary.textContent, "Selected reference",
+				"components need not appear in operation descriptions");
+			searchPaths(app, "A10H7");
+			assert.deepEqual(ids(app), [2, 5, 7].map((i) => `${method}-${i}`),
+				"live membership and confirmed removals satisfy each filter independently");
+			searchPaths(app, "missing-component");
+			assert.deepEqual(ids(app), [], "an unsatisfied live filter still excludes every path");
+			assert.equal(app.get("#path-search-count").textContent, "0 / 7 paths");
+			assert.equal(app.get("#path-search-empty").hidden, false);
+			assert.equal(filterChips(app).length, 3);
+			searchPaths(app, "");
+			assert.deepEqual(ids(app), [1, 2, 3, 4, 5, 6, 7].map((i) => `${method}-${i}`));
+			app.get("#path-search-clear").emit("click");
+			assert.equal(filterChips(app).length, 0);
+			assert.equal(input.placeholder, "Search component (e.g. A10H7)");
+			assert.equal(pathButtons(app).length, 7);
+		}
+		commitSearch(app, "A10H7");
+		searchPaths(app, "MLP0");
+		assert.deepEqual(ids(app), [2, 5, 7].map((i) => `${method}-${i}`),
+			"actual A10H7 membership and an explicit MLP0 removal satisfy the two filters");
+		assert.equal(app.state.pathExplorer.selectedId, `${method}-1`);
+		assert.deepEqual(app.requests, []);
+	});
+
+	test("Enter ignores empty and case-insensitive duplicate filters without imposing a chip limit", () => {
+		const app = searchApp(), input = app.get("#path-search");
+		input.focus();
+		for (const empty of ["", "  "]) commitSearch(app, empty);
+		assert.equal(filterChips(app).length, 0);
+		searchPaths(app, "A9H6");
+		input.emit("keydown", { key: "ArrowRight" });
+		input.emit("keydown", { key: "Enter", isComposing: true });
+		assert.equal(filterChips(app).length, 0);
+		assert.equal(input.value, "A9H6");
+		input.emit("keydown", { key: "Enter" });
+		for (const duplicate of ["a9h6", " A9h6 ", "A9H6", ""]) commitSearch(app, duplicate);
+		assert.equal(filterChips(app).length, 1);
+		assert.equal(input.value, "");
+		assert.equal(app.document.activeElement, input);
+		for (let i = 0; i < 12; i++) commitSearch(app, `component-${i}`);
+		assert.equal(filterChips(app).length, 13);
+		assert.equal(pathButtons(app).length, 0);
+		app.get("#path-search-clear").emit("click");
+		assert.equal(filterChips(app).length, 0);
+		assert.equal(app.get("#path-search-clear").disabled, true);
+		assert.equal(pathButtons(app).length, 7);
+	});
+
+	test("removing one chip preserves other chips and the temporary filter; Clear removes both", () => {
+		const app = searchApp(), input = app.get("#path-search");
+		commitSearch(app, "a9h6");
+		commitSearch(app, "A10H7");
+		searchPaths(app, "mLp0");
+		assert.deepEqual(ids(app), ["path-2", "path-5", "path-7"]);
+		const remove = filterChips(app)[1].querySelectorAll("button")[0];
+		assert.equal(remove.getAttribute("aria-label"), "Remove A10H7 filter");
+		remove.emit("click");
+		assert.deepEqual(filterChips(app).map((chip) => chip.children[0].textContent), ["a9h6"]);
+		assert.equal(input.value, "mLp0");
+		assert.equal(app.document.activeElement, input);
+		assert.deepEqual(ids(app), [1, 2, 3, 4, 5, 6, 7].map((i) => `path-${i}`));
+		assert.equal(app.get("#path-search-count").textContent, "7 / 7 paths");
+		filterChips(app)[0].querySelectorAll("button")[0].emit("click");
+		assert.equal(input.value, "mLp0");
+		assert.equal(input.placeholder, "Search component (e.g. A10H7)");
+		assert.equal(app.get("#path-search-clear").disabled, false);
+		commitSearch(app, "MLP0");
+		searchPaths(app, "A9H6");
+		app.get("#path-search-clear").emit("click");
+		assert.equal(filterChips(app).length, 0);
+		assert.equal(input.value, "");
+		assert.equal(app.get("#path-search-clear").disabled, true);
+		assert.equal(pathButtons(app).length, 7);
+		assert.equal(app.state.pathExplorer.selectedId, "path-1");
+	});
+
+	test("chips and live text highlight substrings while Contains only adds missing confirmed matches", () => {
+		const app = searchApp();
+		const original = new Map([...app.state.pathEntries].map(([id, entry]) => [id, entry.summary.textContent]));
+		const bold = () => app.state.pathEntries.get("path-2").summary.querySelectorAll("strong").map((n) => n.textContent);
+		commitSearch(app, "a10h7");
+		assert.deepEqual(bold(), ["A10H7"]);
+		searchPaths(app, "em");
+		assert.deepEqual(bold(), ["A10H7", "EM"]);
+		assert.deepEqual(containsNames(app, "path-2"), []);
+		app.get("#path-search").emit("keydown", { key: "Enter" });
+		assert.deepEqual(bold(), ["A10H7", "EM"]);
+		for (const [id, entry] of app.state.pathEntries) {
+			assert.equal(entry.summary.textContent, original.get(id));
+			assert.equal(entry.button.children.length, 4);
+		}
+		filterChips(app)[0].querySelectorAll("button")[0].emit("click");
+		assert.deepEqual(bold(), ["EM"]);
+		filterChips(app)[0].querySelectorAll("button")[0].emit("click");
+		assert.deepEqual(bold(), []);
+		assert.equal(app.state.pathEntries.get("path-2").summary.textContent, original.get("path-2"));
+		assert.equal(app.get("#path-list").querySelectorAll(".path-card-route").length, 0);
+	});
+
+	for (const method of ["path", "tree"]) test(`${method}: exact, partial and case-insensitive component searches scan the entire path once`, () => {
+		const app = searchApp(method), original = JSON.stringify(app.state.savedResults[method]);
+		for (const [query, ordinals] of [
+			["A10H7", [2, 5, 7]], ["a10h7", [2, 5, 7]], ["10h", [2, 5, 7]],
+			["  A10h7  ", [2, 5, 7]], ["A9H6", [1, 2, 3, 4, 5, 6, 7]], ["A11H1", [1, 2, 3, 4, 5, 6, 7]],
+			["a1", [1, 2, 3, 4, 5, 6, 7]], ["MLP0", [1, 2, 3, 4, 5, 6, 7]], ["mLp", [1, 2, 3, 4, 5, 6, 7]],
+			["EMB", [1, 2, 3, 4, 5, 6, 7]], ["final", [1, 2, 3, 4, 5, 6, 7]],
+			["A99H99", []], ["Path 2", []], [".*", []], ["<img src=x>", []],
+			["", [1, 2, 3, 4, 5, 6, 7]], ["   ", [1, 2, 3, 4, 5, 6, 7]],
+		]) {
+			searchPaths(app, query);
+			assert.deepEqual(ids(app), ordinals.map((i) => `${method}-${i}`), query);
+			assert.equal(app.get("#path-search-count").textContent, `${ordinals.length} / 7 paths`);
+			assert.equal(app.get("#path-search-empty").hidden, ordinals.length !== 0);
+			assert.equal(app.state.pathExplorer.selectedId, `${method}-1`, "typing never selects another path");
+		}
+		assert.equal(JSON.stringify(app.state.savedResults[method]), original);
+		assert.deepEqual(app.requests, []);
+	});
+
+	test("only matching component names in existing descriptions are bold; no extra sequence is rendered", () => {
+		const app = searchApp();
+		const original = new Map([...app.state.pathEntries].map(([id, entry]) =>
+			[id, entry.summary.children.map((line) => [line.textContent, line.dataset.type])]));
+		for (const query of ["", "  ", "a1", "A10H7", "MLP", "m", "1", "A9H6", ""]) {
+			app.get("#path-search-clear").emit("click");
+			commitSearch(app, query);
+			const normalized = query.trim().toLowerCase();
+			for (const [id, entry] of app.state.pathEntries) {
+				assert.equal(entry.button.querySelectorAll(".path-card-route").length, 0);
+				assert.equal(entry.button.children.filter((node) => !node.hidden).length, entry.contains.hidden ? 3 : 4);
+				assert.deepEqual(entry.summary.children.map((line) => [line.textContent, line.dataset.type]), original.get(id));
+				const names = original.get(id).flatMap(([label]) => label.match(/A\d+H(?:\d+|\*)|MLP\d+|EMB|FINAL/g) || []);
+				const bold = entry.summary.querySelectorAll("strong").map((n) => n.textContent);
+				assert.equal(bold.length > 0, Boolean(normalized) && names.some((name) => name.toLowerCase().includes(normalized)));
+				assert.ok(bold.every((text) => text.toLowerCase().split(normalized).join("") === ""),
+					"only occurrences of the query, not the rest of a matching name, are bold");
+			}
+		}
+		commitSearch(app, "A10H7");
+		assert.equal(app.state.pathEntries.get("path-5").summary
+			.querySelectorAll("strong").length, 2);
+		assert.equal(ids(app).filter((id) => id === "path-5").length, 1);
+		assert.ok(app.state.pathEntries.get("path-2").summary.children
+			.some((line) => line.dataset.type === "added" && line.querySelectorAll("strong")[0]?.textContent === "A10H7"));
+		pathButtons(app).find((button) => button.dataset.pathId === "path-5").emit("click");
+		assert.ok(app.state.pathEntries.get("path-2").summary.children
+			.some((line) => line.dataset.type === "removed" && line.querySelectorAll("strong")[0]?.textContent === "A10H7"));
+		app.get("#path-search-clear").emit("click");
+		assert.equal(app.get("#path-search").value, "");
+		assert.equal(app.get("#path-search-count").textContent, "7 / 7 paths");
+		assert.equal(app.get("#path-search-clear").disabled, true);
+		assert.equal(app.get("#path-list").querySelectorAll(".path-card-route").length, 0);
+		assert.ok([...app.state.pathEntries.values()].every((entry) => entry.summary.querySelectorAll("strong").length === 0));
+		assert.equal(app.document.activeElement, app.get("#path-search"));
+		assert.equal(app.state.pathExplorer.selectedId, "path-5");
+	});
+
+	for (const method of ["path", "tree"]) test(`${method}: membership and explicit reference removals determine search results`, () => {
+		const app = searchApp(method), prefix = `${method}-`;
+		assert.match(app.state.pathEntries.get(prefix + "2").summary.textContent, /Removed MLP0/);
+		assert.match(app.state.pathEntries.get(prefix + "2").summary.textContent, /Removed A11H1/);
+		searchPaths(app, "MLP0");
+		assert.equal(ids(app).length, 7, "both actual membership and explicit removal qualify");
+		searchPaths(app, "A11H1");
+		assert.equal(ids(app).length, 7);
+		assert.equal(app.state.pathEntries.get(prefix + "1").summary.textContent, "Selected reference");
+		searchPaths(app, "a9h6");
+		assert.equal(pathButtons(app).length, 7, "a shared component qualifies paths even without an operation mentioning it");
+		for (const entry of app.state.pathEntries.values()) {
+			assert.doesNotMatch(entry.summary.textContent, /A9H6/);
+			assert.equal(entry.summary.querySelectorAll("strong").length, 0);
+		}
+		pathButtons(app).find((button) => button.dataset.pathId === prefix + "2").emit("click");
+		assert.match(app.state.pathEntries.get(prefix + "1").summary.textContent, /Removed A10H7/);
+		searchPaths(app, "A10H7");
+		assert.deepEqual(ids(app), [1, 2, 3, 4, 5, 6, 7].map((i) => prefix + i),
+			"the new reference includes both removal-only and replacement-only paths");
+		assert.deepEqual(containsNames(app, prefix + "1"), []);
+		assert.equal(app.state.pathEntries.get(prefix + "2").summary.textContent, "Selected reference");
+		assert.doesNotMatch(app.state.pathEntries.get(prefix + "7").summary.textContent, /A10H7/);
+		assert.equal(app.state.pathExplorer.selectedId, prefix + "2");
+	});
+
+	test("replacement descriptions preserve arrows and positions while bolding exact substrings in component names", () => {
+		const app = appHarness(), graph = fixture();
+		Object.assign(graph.nodes.find((n) => n.id === "c"), { kind: "attn", layer: 10, head: 70 });
+		app.state.savedResults.path = saved(graph);
+		app.restoreSavedResult("path");
+		app.onClickNode({ id: "a" });
+		const summary = () => app.state.pathEntries.get("path-2").summary;
+		const before = summary().children.map((line) => line.textContent);
+		for (const [query, expected] of [["a10h7", ["A10H7"]], ["0", ["0", "0", "0"]],
+			["m", ["M", "M"]], ["1", ["1"]]]) {
+			app.get("#path-search-clear").emit("click");
+			commitSearch(app, query);
+			assert.deepEqual(summary().children.map((line) => line.textContent), before);
+			assert.deepEqual(summary().querySelectorAll("strong").map((n) => n.textContent), expected);
+		}
+		app.get("#path-search-clear").emit("click");
+		assert.deepEqual(summary().children.map((line) => line.textContent), before);
+		assert.equal(summary().querySelectorAll("strong").length, 0);
+	});
+
+	test("attention names with all-head markers are highlighted without treating the query as a regular expression", () => {
+		const app = appHarness(), graph = occurrenceFixture();
+		for (const n of [...graph.nodes, ...graph.path_provenance.occurrences].filter((n) => n.kind === "attn")) n.head = null;
+		Object.assign(graph.path_provenance.occurrences.find((n) => n.id === "path-3-occ-1"), { variant: "KV", kv_position: 0 });
+		app.state.savedResults.path = saved(graph);
+		app.restoreSavedResult("path");
+		app.onClickNode({ id: "a" });
+		commitSearch(app, "a0h*");
+		assert.equal(pathButtons(app).length, 7);
+		const summary = app.state.pathEntries.get("path-3").summary;
+		assert.deepEqual(summary.children.map((line) => line.textContent), ["A0H*: Q → KV", "A0H* source: all eligible → 0"]);
+		assert.deepEqual(summary.querySelectorAll("strong").map((n) => n.textContent), ["A0H*", "A0H*"]);
+	});
+
+	test("filtering preserves sorting, selection, graph lanes, hover and the selected component panel", () => {
+		const app = searchApp();
+		commitSearch(app, "a9h6");
+		app.render();
+		const grid = app.get("#grid"), geometry = snapshotGraph(app.get), lanes = laneSnapshot(grid);
+		app.get("#path-sort").children[1].emit("click");
+		const diagram = app.get("#selected-path-diagram");
+		diagram.querySelectorAll(".path-component").find((n) => n.dataset.kind === "attn").emit("click");
+		diagram.scrollTop = 90;
+		const component = app.state.componentSelection, diagramNodes = [...diagram.children];
+		app.get("#component-decoding-content").scrollTop = 40;
+		grid.querySelectorAll(".chip").find((n) => n.dataset.id === "a").emit("mouseenter");
+		const hover = app.state.hover, tooltip = app.get("#tooltip").innerHTML;
+		searchPaths(app, "A10H7");
+		assert.deepEqual(ids(app), ["path-7", "path-2", "path-5"]);
+		assert.equal(app.state.pathExplorer.sortOrder, "signed");
+		assert.equal(app.state.pathExplorer.selectedId, "path-1");
+		assert.ok(pathButtons(app).every((b) => b.attrs["aria-pressed"] === "false"), "the reference may be filtered out");
+		assert.equal(app.state.componentSelection, component);
+		assert.deepEqual(diagram.children, diagramNodes);
+		assert.equal(diagram.scrollTop, 90);
+		assert.equal(app.get("#component-decoding-content").scrollTop, 40);
+		searchPaths(app, "A99H99");
+		assert.equal(app.get("#component-decoding-content").scrollTop, 40);
+		assert.equal(app.get("#path-search-empty").hidden, false);
+		assert.equal(app.get("#path-sort-toggle").disabled, false);
+		assert.equal(app.state.hover, hover);
+		assert.equal(app.get("#tooltip").innerHTML, tooltip);
+		app.render();
+		assert.deepEqual(snapshotGraph(app.get), geometry);
+		assert.deepEqual(laneSnapshot(grid), lanes);
+		searchPaths(app, "A1");
+		app.get("#path-sort").children[2].emit("click");
+		assert.deepEqual(ids(app), ["path-2", "path-3", "path-7", "path-1", "path-4", "path-5", "path-6"]);
+		app.get("#path-list").scrollTop = 110;
+		pathButtons(app)[0].emit("click");
+		app.render();
+		assert.equal(app.state.pathExplorer.selectedId, "path-2");
+		assert.equal(pathButtons(app)[0].attrs["aria-pressed"], "true");
+		assert.equal(app.get("#path-list").scrollTop, 110);
+		assert.deepEqual(laneSnapshot(grid), lanes);
+		searchPaths(app, "A10H7");
+		grid.querySelectorAll(".path-hit").find((p) => p.dataset.pathId === "path-3").emit("click");
+		assert.equal(app.state.pathExplorer.selectedId, "path-3", "graph selection is not restricted by the search");
+		assert.deepEqual(ids(app), ["path-2", "path-7", "path-5"]);
+		app.get("#path-search-clear").emit("click");
+		assert.deepEqual(ids(app), ["path-2", "path-3", "path-7", "path-1", "path-4", "path-5", "path-6"]);
+		assert.equal(pathButtons(app)[1].attrs["aria-pressed"], "true");
+		assert.equal(app.state.pathExplorer.sortOrder, "absolute");
+	});
+
+	test("the match counter uses paths available through the current node, excluding incomplete branches", () => {
+		const app = searchApp();
+		searchPaths(app, "MLP0");
+		app.onClickNode({ id: "e1" });
+		assert.deepEqual(ids(app), ["path-2", "path-4", "path-6"]);
+		assert.equal(app.get("#path-search").value, "");
+		assert.equal(app.get("#path-search-count").textContent, "3 / 3 paths");
+		searchPaths(app, "MLP0");
+		assert.deepEqual(ids(app), ["path-4", "path-6"]);
+		assert.equal(app.get("#path-search-count").textContent, "2 / 3 paths");
+		searchPaths(app, "");
+		assert.deepEqual(ids(app), ["path-2", "path-4", "path-6"]);
+		app.onClickNode({ id: "spare" });
+		assert.equal(app.get("#path-search-count").textContent, "0 / 0 paths");
+		assert.equal(app.get("#path-search-row").hidden, true);
+	});
+
+	test("clear, circuit loading/import, method changes and live discovery reset search; failed import preserves it", async () => {
+		const app = searchApp();
+		commitSearch(app, "a9h6");
+		searchPaths(app, "A10H7");
+		await app.importGraphFile({ name: "invalid.json", text: async () => "{bad" });
+		assert.equal(app.get("#path-search").value, "A10H7");
+		assert.equal(filterChips(app).length, 1);
+		assert.deepEqual(ids(app), ["path-2", "path-5", "path-7"]);
+		for (const reset of [
+			() => app.get("#path-clear").emit("click"),
+			() => app.restoreSavedResult("path"),
+			() => app.importGraphFile({ name: "next.json", text: async () => JSON.stringify(searchResult()) }),
+			() => { app.state.savedResults.tree = searchResult("tree"); app.selectMethod("tree"); },
+			() => app.clearDisplay(),
+			() => app.attachLiveGraph({ method: "path", params: {}, liveState: app.createLiveGraphState() }),
+		]) {
+			app.restoreSavedResult("path");
+			app.onClickNode({ id: "a" });
+			commitSearch(app, "a9h6");
+			searchPaths(app, "A10H7");
+			await reset();
+			assert.equal(app.get("#path-search").value, "");
+			assert.equal(filterChips(app).length, 0);
+			assert.equal(containsRows(app).length, 0);
+			assert.equal(app.get("#path-search").placeholder, "Search component (e.g. A10H7)");
+			assert.equal(app.get("#path-search-count").textContent, "0 / 0 paths");
+			assert.equal(app.get("#path-search-empty").hidden, true);
+			assert.equal(app.get("#path-explorer").hidden, true);
+			if (!app.state.result) app.restoreSavedResult("path");
+			app.onClickNode({ id: "a" });
+			assert.equal(pathButtons(app).length, 7);
+			assert.equal(app.get("#path-list").querySelectorAll(".path-card-route").length, 0);
+		}
+		assert.deepEqual(app.requests, []);
+	});
+});
+
 describe("Selected path diagram rendering", () => {
 
 test("selected diagram adapts the original marker styles and query links, preserving the full occurrence order", () => {
@@ -1448,6 +2419,39 @@ describe("Always-visible final path probabilities", () => {
 		return result;
 	}
 	const charts = (app) => app.get("#path-list").querySelectorAll(".path-probability-chart");
+
+	for (const method of ["tree", "path"]) test(`${method}: searching retains each path's scores, probability values, role colors and result-wide scale`, () => {
+		const app = appHarness(), result = probabilityResult(method);
+		result.graph.path_provenance.paths.forEach((p, i) => { p.score = i / 10; });
+		const high = result.graph.path_provenance.paths[0].probability_comparison.tokens[0];
+		high.patched = .61; high.delta = high.patched - high.reference;
+		const original = JSON.stringify(result);
+		app.state.savedResults[method] = result;
+		app.restoreSavedResult(method);
+		app.onClickNode({ id: "a" });
+		const scale = app.state.result.probabilityScale;
+		const values = (entry) => ({
+			score: entry.button.querySelectorAll(".path-score")[0].textContent,
+			values: entry.probabilities.querySelectorAll(".path-probability-value").map((n) => n.textContent),
+			bars: entry.probabilities.querySelectorAll(".path-probability-bar").map((n) => [n.attrs.y, n.attrs.height]),
+			roles: entry.probabilities.querySelectorAll(".path-probability-bar-group").map((n) => n.dataset.role),
+			colors: entry.probabilities.querySelectorAll("pattern").map((n) => n.children[0].attrs.fill),
+		});
+		const before = new Map([...app.state.pathEntries].map(([id, entry]) => [id, values(entry)]));
+		commitSearch(app, "a0h0");
+		commitSearch(app, "mLp1");
+		searchPaths(app, "EMB");
+		assert.equal(charts(app).length, 3);
+		assert.equal(app.state.pathExplorer.selectedId, `${method}-1`);
+		assert.equal(app.state.result.probabilityScale, scale);
+		assert.ok(charts(app).every((chart) => chart.dataset.axisMax === "0.8"), "a filtered-out path still sets the shared axis");
+		for (const [id, entry] of app.state.pathEntries) assert.deepEqual(values(entry), before.get(id));
+		app.get("#path-search-clear").emit("click");
+		assert.equal(charts(app).length, 7);
+		for (const [id, entry] of app.state.pathEntries) assert.deepEqual(values(entry), before.get(id));
+		assert.equal(JSON.stringify(result), original);
+		assert.deepEqual(app.requests, []);
+	});
 
 	for (const method of ["tree", "path"]) test(`${method}: the result-wide axis includes offscreen paths and stays stable through navigation and sorting`, () => {
 		const app = appHarness(), result = probabilityResult(method);

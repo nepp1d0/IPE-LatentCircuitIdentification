@@ -25,6 +25,10 @@ test("single component substitutions are distinguished from intervention changes
 	const diff = P.comparePaths(a, b);
 	assert.deepEqual(diff.differences.map((d) => d.type), ["component"]);
 	assert.match(diff.differences[0].label, /A5H5.* → A5H9/);
+	assert.equal(diff.differences[0].component, a.components.find((n) => n.kind === "attn"),
+		"replacement data retains the original left-hand component");
+	assert.equal(P.comparePaths(b, a).differences[0].component, b.components.find((n) => n.kind === "attn"),
+		"reversing the reference reverses the removed component");
 	assert.equal(diff.sameGeometry, false);
 	assert.equal(diff.patchingOnly, false);
 });
@@ -57,9 +61,11 @@ test("different-length paths align shared components instead of comparing array 
 	assert.equal(added.length, 1);
 	assert.equal(added[0].type, "added");
 	assert.match(added[0].label, /Added A3H2/);
-	const removed = P.comparePaths(path(longer), path(base)).differences;
+	const reference = path(longer);
+	const removed = P.comparePaths(reference, path(base)).differences;
 	assert.equal(removed.length, 1);
 	assert.equal(removed[0].type, "removed");
+	assert.equal(removed[0].component, reference.components.find((n) => n.kind === "attn" && n.layer === 3));
 });
 
 test("alignment retains a shared middle component when a removal and insertion shift its index", () => {
@@ -86,6 +92,7 @@ test("repeated original occurrences are not collapsed, with exact metadata break
 	assert.equal(diff.length, 1);
 	assert.equal(diff[0].type, "removed");
 	assert.match(diff[0].label, /\[Q\]/);
+	assert.equal(diff[0].component, q, "removal data retains the exact reference occurrence");
 	assert.equal(P.comparePaths(a, b).sameGeometry, true);
 });
 

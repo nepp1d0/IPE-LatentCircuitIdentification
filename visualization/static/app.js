@@ -45,6 +45,8 @@ const state = {
 	hover: null,
 	pathExplorer: null,          // completed-result provenance; independent of hover/cache
 	pathEntries: new Map(),     // sidebar DOM references, separate from cached result data
+	pathSearchFilters: [],     // committed component filters; input text remains a live filter
+	pathSearchIncludeInput: false, // include temporary Contains matches after explicit path selection
 	componentSelection: null,  // {path, index}; local to the summary, never graph selection
 	componentDecodingSource: null, // explicit panel preference; null uses the circuit's mode
 	admitQueue: [],          // incoming admit events, revealed one by one
@@ -369,25 +371,87 @@ function updatePathControls() {
 	$("#path-legend-row").hidden = !hasPaths;
 	$("#path-sort-wrap").hidden = !hasPaths;
 	$("#path-score-context").hidden = !hasPaths;
+	$("#path-search-row").hidden = !hasPaths;
 	PathProbabilities.renderGuide($("#path-probability-guide"), hasPaths ? state.result?.meta : null,
 		hasPaths ? explorer.listedPaths() : [], state.result?.params);
 	if (!hasPaths) setPathSortOpen(false);
 	$("#path-explorer").hidden = !active;
 	$("#app").classList.toggle("exploring-paths", active);
 	$("#threshold-slider").disabled = Boolean(hasPaths);
-	const list = $("#path-list");
-	for (const entry of state.pathEntries.values()) PathProbabilities.dispose(entry.probabilities);
-	list.replaceChildren();
-	state.pathEntries.clear();
 	if (!active) {
+		resetPathSearch();
 		setPathInfoOpen(false);
+		updatePathList();
 		updateSelectedPathDiagram(null);
 		return;
 	}
 	updatePathHeader(explorer);
 	const paths = explorer.listedPaths();
 	$("#path-score-context").textContent = PathPresentation.scoreContext(paths, state.result?.meta);
-	for (const path of paths) {
+	updatePathList();
+	updateSelectedPathDiagram(explorer.index.paths.get(explorer.selectedId) || null);
+}
+
+function resetPathSearch() {
+	state.pathSearchFilters = [];
+	state.pathSearchIncludeInput = false;
+	$("#path-search").value = "";
+}
+
+function pathSearchTerms(filters = [...state.pathSearchFilters, $("#path-search").value]) {
+	return filters.map((term) => term.trim().toLowerCase()).filter(Boolean);
+}
+
+function updatePathList(scrollSelected = false) {
+	const explorer = state.pathExplorer;
+	const paths = explorer?.active ? explorer.listedPaths() : [];
+	const terms = pathSearchTerms();
+	const reference = explorer?.index.paths.get(explorer.selectedId);
+	const anchor = state.nodes.get(explorer?.nodeId);
+	const anchorName = anchor && PathExploration.componentName(anchor);
+	const matches = paths.filter((path) => {
+		const components = [...path.components];
+		if (terms.length) {
+			// Removed or replaced non-anchor reference components extend membership matches.
+			for (const diff of PathExploration.comparePaths(reference, path).differences) {
+				if (["removed", "component"].includes(diff.type) && PathExploration.componentName(diff.component) !== anchorName) {
+					components.push(diff.component);
+				}
+			}
+		}
+		return terms.every((term) => components.some((component) =>
+			PathExploration.componentName(component).toLowerCase().includes(term)));
+	});
+	const search = $("#path-search"), chips = $("#path-search-chips");
+	chips.replaceChildren();
+	for (const [i, filter] of state.pathSearchFilters.entries()) {
+		const chip = document.createElement("span");
+		chip.setAttribute("class", "path-search-chip");
+		chip.setAttribute("role", "listitem");
+		const label = document.createElement("span");
+		label.textContent = filter;
+		const remove = document.createElement("button");
+		remove.type = "button";
+		remove.textContent = "×";
+		remove.setAttribute("aria-label", `Remove ${filter} filter`);
+		remove.addEventListener("click", () => {
+			state.pathSearchFilters.splice(i, 1);
+			updatePathList();
+			search.focus({ preventScroll: true });
+		});
+		chip.appendChild(label);
+		chip.appendChild(remove);
+		chips.appendChild(chip);
+	}
+	search.placeholder = state.pathSearchFilters.length ? "Add component..." : "Search component (e.g. A10H7)";
+	$("#path-search-count").textContent = `${matches.length} / ${paths.length} paths`;
+	$("#path-search-clear").disabled = state.pathSearchFilters.length === 0 && search.value.length === 0;
+	$("#path-search-empty").hidden = terms.length === 0 || matches.length > 0;
+	const list = $("#path-list");
+	for (const entry of state.pathEntries.values()) PathProbabilities.dispose(entry.probabilities);
+	list.replaceChildren();
+	state.pathEntries.clear();
+	for (const path of matches) {
 		const row = document.createElement("div");
 		row.setAttribute("class", "path-entry");
 		row.dataset.pathId = path.id;
@@ -417,9 +481,13 @@ function updatePathControls() {
 		heading.appendChild(score);
 		const summary = document.createElement("span");
 		summary.setAttribute("class", "path-card-summary");
+		const contains = document.createElement("span");
+		contains.setAttribute("class", "path-card-contains");
+		contains.hidden = true;
 		const note = document.createElement("small");
 		note.setAttribute("class", "path-route-note");
 		button.appendChild(heading);
+		button.appendChild(contains);
 		button.appendChild(summary);
 		button.appendChild(note);
 		info.appendChild(button);
@@ -430,10 +498,10 @@ function updatePathControls() {
 		list.appendChild(row);
 		PathProbabilities.render(probabilities, path, state.result?.meta,
 			{ sharedGuide: true, params: state.result?.params, scale: state.result?.probabilityScale });
-		state.pathEntries.set(path.id, { row, button, summary, note, probabilities });
+		state.pathEntries.set(path.id, { row, button, contains, summary, note, probabilities });
 	}
 	list.scrollTop = 0;
-	updatePathSelectionControls();
+	updatePathSelectionControls(scrollSelected);
 }
 
 function updateSelectedPathDiagram(path) {
@@ -486,8 +554,12 @@ function selectPathComponent(path, index) {
 function updatePathSelectionControls(scrollSelected = false) {
 	const explorer = state.pathExplorer;
 	const reference = explorer?.index.paths.get(explorer.selectedId);
+	const terms = pathSearchTerms();
+	const containsTerms = state.pathSearchIncludeInput ? terms : pathSearchTerms(state.pathSearchFilters);
 	for (const [id, entry] of state.pathEntries) {
 		const path = explorer.index.paths.get(id);
+		const matchingNames = new Set(terms.length ? [...reference.components, ...path.components]
+			.map(PathExploration.componentName).filter((name) => terms.some((term) => name.toLowerCase().includes(term))) : []);
 		const selected = id === reference?.id;
 		entry.button.setAttribute("aria-pressed", String(selected));
 		entry.row.setAttribute("data-selected", String(selected));
@@ -495,10 +567,54 @@ function updatePathSelectionControls(scrollSelected = false) {
 		const diffs = comparison.differences;
 		const labels = selected ? ["Selected reference"] : diffs.length ? diffs.map(PathPresentation.differenceLabel)
 			: [comparison.metadataIncomplete ? "No differences in available metadata" : "Same components and patching"];
+		entry.contains.replaceChildren();
+		entry.contains.hidden = true;
+		if (containsTerms.length) {
+			// Removed names and the left side of replacements describe the reference, not this path.
+			const representedNames = new Set(diffs.filter((diff) => diff.type !== "removed").flatMap((diff) =>
+				(diff.type === "component" ? diff.label.split(" → ")[1] : diff.label).match(/[\w*]+/g)));
+			const names = [...new Set(path.components.map(PathExploration.componentName))]
+				.filter((name) => containsTerms.some((term) => name.toLowerCase().includes(term)) && !representedNames.has(name));
+			entry.contains.hidden = names.length === 0;
+			if (names.length) {
+				const label = document.createElement("span");
+				label.textContent = "Contains:";
+				entry.contains.appendChild(label);
+				for (const name of names) {
+					const tag = document.createElement("span");
+					tag.setAttribute("class", "path-contains-tag");
+					tag.textContent = name;
+					entry.contains.appendChild(tag);
+				}
+			}
+		}
 		entry.summary.replaceChildren();
 		for (const [i, label] of labels.entries()) {
 			const line = document.createElement("span");
-			line.textContent = label;
+			if (terms.length) {
+				// Keep component names separate from operation text and intervention metadata.
+				for (const part of label.match(/[\w*]+|[^\w*]+/g)) {
+					// Mark the union of matches so overlapping filters never nest bold elements.
+					const highlighted = Array(part.length).fill(false);
+					if (matchingNames.has(part)) {
+						const lower = part.toLowerCase();
+						for (const term of terms) {
+							for (let at = lower.indexOf(term); at !== -1; at = lower.indexOf(term, at + 1)) {
+								highlighted.fill(true, at, at + term.length);
+							}
+						}
+					}
+					let start = 0;
+					while (start < part.length) {
+						let end = start + 1;
+						while (end < part.length && highlighted[end] === highlighted[start]) end++;
+						const text = document.createElement(highlighted[start] ? "strong" : "span");
+						text.textContent = part.slice(start, end);
+						line.appendChild(text);
+						start = end;
+					}
+				}
+			} else line.textContent = label;
 			if (!selected && diffs[i]) line.dataset.type = diffs[i].type;
 			entry.summary.appendChild(line);
 		}
@@ -512,18 +628,47 @@ function updatePathSelectionControls(scrollSelected = false) {
 		entry.note.hidden = notes.length === 0;
 		if (scrollSelected && selected) entry.button.scrollIntoView({ block: "nearest" });
 	}
-	updateSelectedPathDiagram(reference || null);
+}
+
+function savePathListScroll(id = state.pathExplorer?.selectedId) {
+	const list = $("#path-list"), scrollTop = list.scrollTop;
+	const row = state.pathEntries.get(id)?.row;
+	const offset = row ? row.getBoundingClientRect().top - list.getBoundingClientRect().top : null;
+	return () => {
+		list.scrollTop = scrollTop;
+		const selectedRow = state.pathEntries.get(id)?.row;
+		// Anchor the row visually even if comparisons change its position in the rebuilt list.
+		if (selectedRow && offset !== null) {
+			list.scrollTop += selectedRow.getBoundingClientRect().top - list.getBoundingClientRect().top - offset;
+		}
+	};
 }
 
 function selectPath(id, fromGraph = false) {
 	if (!state.result || !state.pathExplorer?.select(id)) return;
+	const restoreScroll = fromGraph ? null : savePathListScroll(id);
+	const terms = pathSearchTerms();
+	if (!fromGraph && terms.length && state.pathEntries.has(id)) {
+		const names = state.pathExplorer.index.paths.get(id).components
+			.map((component) => PathExploration.componentName(component).toLowerCase());
+		const matches = (term) => names.some((name) => name.includes(term.trim().toLowerCase()));
+		state.pathSearchFilters = state.pathSearchFilters.filter(matches);
+		const search = $("#path-search");
+		if (!matches(search.value)) search.value = "";
+	}
+	state.pathSearchIncludeInput = true;
 	clearHover();
-	updatePathSelectionControls(fromGraph);
+	if (terms.length) updatePathList(fromGraph);
+	else updatePathSelectionControls(fromGraph);
+	updateSelectedPathDiagram(state.pathExplorer.index.paths.get(id));
+	restoreScroll?.();
 	scheduleRender();
 }
 
 function onClickNode(n) {
+	const previousNodeId = state.pathExplorer?.nodeId;
 	if (!state.result || !state.pathExplorer?.open(n.id)) return;
+	if (n.id !== previousNodeId) resetPathSearch();
 	clearHover();
 	updatePathControls();
 	scheduleRender();
@@ -963,6 +1108,36 @@ function setupPanZoom() {
 /* Inspector-only presentation controls; never change paths or the SVG view. */
 function setupPathInspector() {
 	const app = $("#app"), panel = $("#path-explorer"), handle = $("#path-resize-handle");
+	const search = $("#path-search");
+	search.addEventListener("input", () => {
+		state.pathSearchIncludeInput = false;
+		updatePathList();
+	});
+	search.addEventListener("keydown", (event) => {
+		if (event.isComposing) return;
+		if (event.key === "Backspace" && document.activeElement === search && search.value === "" && state.pathSearchFilters.length) {
+			event.preventDefault();
+			state.pathSearchFilters.pop();
+			updatePathList();
+			return;
+		}
+		if (event.key !== "Enter") return;
+		event.preventDefault();
+		const restoreScroll = savePathListScroll();
+		const filter = search.value.trim();
+		if (filter && !state.pathSearchFilters.some((term) => term.toLowerCase() === filter.toLowerCase())) {
+			state.pathSearchFilters.push(filter);
+		}
+		state.pathSearchIncludeInput = false;
+		search.value = "";
+		updatePathList();
+		restoreScroll();
+	});
+	$("#path-search-clear").addEventListener("click", () => {
+		resetPathSearch();
+		updatePathList();
+		search.focus({ preventScroll: true });
+	});
 	const info = $("#path-info"), infoWrap = $("#path-info-wrap");
 	const decodingInfo = $("#component-decoding-info"), decodingInfoWrap = $("#component-decoding-info-wrap");
 	decodingInfo.addEventListener("click", () => {

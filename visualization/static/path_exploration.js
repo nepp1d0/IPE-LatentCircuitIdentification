@@ -229,9 +229,10 @@ const PathExploration = (() => {
 		const differences = [], removed = [], added = [];
 		const flush = () => {
 			if (removed.length === 1 && added.length === 1) {
-				differences.push({ type: "component", label: `${componentLabel(removed[0])} → ${componentLabel(added[0])}` });
+				differences.push({ type: "component", component: removed[0],
+					label: `${componentLabel(removed[0])} → ${componentLabel(added[0])}` });
 			} else {
-				for (const n of removed) differences.push({ type: "removed", label: `Removed ${componentLabel(n)}` });
+				for (const n of removed) differences.push({ type: "removed", component: n, label: `Removed ${componentLabel(n)}` });
 				for (const n of added) differences.push({ type: "added", label: `Added ${componentLabel(n)}` });
 			}
 			removed.length = added.length = 0;

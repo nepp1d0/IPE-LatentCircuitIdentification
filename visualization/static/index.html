@@ -175,6 +175,26 @@
 					</div>
 				</div>
 			</div>
+			<div id="path-legend-row" aria-label="Path and probability chart legend">
+				<div id="path-key" class="path-exploration-legend" role="group" aria-label="Path highlighting">
+					<span><span class="path-line-sample selected" aria-hidden="true"></span>Selected</span>
+					<span><span class="path-line-sample alternative" aria-hidden="true"></span>Alternatives</span>
+				</div>
+				<section id="path-probability-guide" aria-label="Final prediction probability chart legend" hidden></section>
+			</div>
+			<div id="path-search-row">
+				<div class="path-search-field">
+					<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+						<circle cx="6.5" cy="6.5" r="4.5"></circle><path d="m10 10 4 4"></path>
+					</svg>
+					<div class="path-search-terms">
+						<span id="path-search-chips" role="list" aria-label="Component filters"></span>
+						<input id="path-search" type="text" placeholder="Search component (e.g. A10H7)" aria-label="Search component" aria-controls="path-list" autocomplete="off" spellcheck="false">
+					</div>
+					<button id="path-search-clear" type="button" aria-label="Clear component search" disabled>&times;</button>
+				</div>
+				<span id="path-search-count" role="status" aria-live="polite" aria-atomic="true">0 / 0 paths</span>
+			</div>
 			<div class="path-count-row">
 				<div id="path-count" role="status" aria-live="polite"></div>
 				<div id="path-sort-wrap">
@@ -201,16 +221,10 @@
 					</div>
 				</div>
 			</div>
-			<div id="path-legend-row" aria-label="Path and probability chart legend">
-				<div id="path-key" class="path-exploration-legend" role="group" aria-label="Path highlighting">
-					<span><span class="path-line-sample selected" aria-hidden="true"></span>Selected</span>
-					<span><span class="path-line-sample alternative" aria-hidden="true"></span>Alternatives</span>
-				</div>
-				<section id="path-probability-guide" aria-label="Final prediction probability chart legend" hidden></section>
-			</div>
 		</header>
 		<p id="path-help" class="hint" hidden></p>
 		<p id="path-score-context" class="visually-hidden" hidden></p>
+		<p id="path-search-empty" class="hint" hidden>No matching paths found</p>
 		<div id="path-list" role="group" aria-label="Original discovered paths" aria-describedby="path-score-context"></div>
 		<section id="selected-path-details" hidden aria-labelledby="selected-path-heading">
 			<div class="path-component-layout">

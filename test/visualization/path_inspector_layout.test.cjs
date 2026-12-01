@@ -292,6 +292,407 @@ test("Inspector container width and Clear/header stability preserve manual circu
 			await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1 });
 			await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
 		};
+		// Selection anchors the clicked row, not a stale scrollTop, when descriptions change height.
+		let descriptionsShifted = false;
+		for (const width of [1440, 390]) for (const filtered of [false, true]) {
+			await viewport(width);
+			await evaluate(`(() => {restoreSavedResult('path');onClickNode({id:'a'});render();
+				document.querySelector('#path-sort button[value="absolute"]').click();
+				${filtered ? `const input=document.querySelector('#path-search');
+					input.value='A5H';input.dispatchEvent(new Event('input'));
+					input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+					input.value='MLP6';input.dispatchEvent(new Event('input'));` : ""}})()`);
+			const before = await evaluate(`(() => {
+				const list=document.querySelector('#path-list'),row=document.querySelector('.path-entry[data-path-id="path-4"]');
+				list.scrollTop+=row.getBoundingClientRect().top-list.getBoundingClientRect().top-25;
+				list.scrollIntoView({block:'center'});
+				const r=row.getBoundingClientRect(),heading=row.querySelector('.path-card-heading').getBoundingClientRect(),
+					offset=r.top-list.getBoundingClientRect().top;
+				return {offset,scrollTop:list.scrollTop,contentTop:offset+list.scrollTop,
+					x:${filtered && width === 1440} ? heading.left+10 : r.left+5,
+					y:${filtered && width === 1440} ? heading.top+3 : r.top+10,
+					ids:[...document.querySelectorAll('.path-select')].map(n=>n.dataset.pathId),
+					description:document.querySelector('.path-entry[data-path-id="path-3"] .path-card-summary').textContent};
+			})()`);
+			assert.ok(before.scrollTop > 0, "selection starts in a scrolled list");
+			await clickAt(before.x, before.y);
+			await evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);
+			const after = await evaluate(`(() => {
+				const list=document.querySelector('#path-list'),row=document.querySelector('.path-entry[data-path-id="path-4"]'),
+					offset=row.getBoundingClientRect().top-list.getBoundingClientRect().top;
+				return {offset,scrollTop:list.scrollTop,contentTop:offset+list.scrollTop,selected:row.dataset.selected,
+					summary:row.querySelector('.path-card-summary').textContent,selection:state.pathExplorer.selectedId,
+					ids:[...document.querySelectorAll('.path-select')].map(n=>n.dataset.pathId),order:state.pathExplorer.sortOrder,
+					filters:[...document.querySelectorAll('.path-search-chip > span')].map(n=>n.textContent),
+					input:document.querySelector('#path-search').value,
+					description:document.querySelector('.path-entry[data-path-id="path-3"] .path-card-summary').textContent};
+			})()`);
+			assert.ok(Math.abs(after.offset-before.offset)<1,
+				`selected row stays in place at ${width}px, filtered=${filtered}: ${JSON.stringify({before,after})}`);
+			assert.ok(after.scrollTop > 0, "selection does not jump to the beginning");
+			descriptionsShifted ||= Math.abs(after.contentTop-before.contentTop)>1;
+			assert.equal(after.selected, "true"); assert.equal(after.selection, "path-4");
+			assert.equal(after.summary, "Selected reference");
+			assert.notEqual(after.description, before.description, "surrounding descriptions use the new reference");
+			assert.deepEqual(after.ids, before.ids, "selection never promotes a path in the sorted list");
+			assert.equal(after.order, "absolute");
+			assert.deepEqual(after.filters, filtered ? ["A5H"] : []);
+			assert.equal(after.input, filtered ? "MLP6" : "");
+			const confirmationState = () => evaluate(`(() => {
+				const list=document.querySelector('#path-list'),row=document.querySelector('.path-entry[data-path-id="path-4"]');
+				return {offset:row.getBoundingClientRect().top-list.getBoundingClientRect().top,scrollTop:list.scrollTop,
+					selection:state.pathExplorer.selectedId,order:state.pathExplorer.sortOrder,focus:document.activeElement.id,
+					value:document.querySelector('#path-search').value,
+					filters:[...document.querySelectorAll('.path-search-chip > span')].map(n=>n.textContent),
+					rows:[...document.querySelectorAll('.path-select')].map(n=>({id:n.dataset.pathId,
+						summary:n.querySelector('.path-card-summary').textContent,
+						bold:[...n.querySelectorAll('.path-card-summary strong')].map(n=>n.textContent),
+						tags:[...n.querySelectorAll('.path-contains-tag')].map(n=>n.textContent)}))};
+			})()`);
+			for (const term of filtered ? ["MLP6", "EMB"] : ["A5H", "MLP6"]) {
+				await evaluate(`(() => {
+					const input=document.querySelector('#path-search'),list=document.querySelector('#path-list');
+					input.value=${JSON.stringify(term)};input.dispatchEvent(new Event('input'));
+					selectPath('path-4');
+					const row=document.querySelector('.path-entry[data-path-id="path-4"]');
+					list.scrollTop+=row.getBoundingClientRect().top-list.getBoundingClientRect().top-25;
+					input.focus({preventScroll:true});
+				})()`);
+				const beforeConfirm = await confirmationState();
+				assert.ok(beforeConfirm.scrollTop > 0);
+				await pressKey("Enter", 13, "\r");
+				await evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);
+				const confirmed = await confirmationState();
+				assert.ok(Math.abs(confirmed.offset-beforeConfirm.offset)<1,
+					`Enter anchors the reference at ${width}px for ${term}: ${JSON.stringify({beforeConfirm,confirmed})}`);
+				assert.ok(confirmed.scrollTop > 0, "Enter does not scroll to the beginning");
+				assert.deepEqual(confirmed.rows, beforeConfirm.rows, "confirmation preserves results, highlighting and Contains tags");
+				assert.equal(confirmed.selection, "path-4"); assert.equal(confirmed.order, "absolute");
+				assert.equal(confirmed.focus, "path-search"); assert.equal(confirmed.value, "");
+				assert.deepEqual(confirmed.filters, [...beforeConfirm.filters, term]);
+			}
+		}
+		assert.ok(descriptionsShifted, "the regression covers row-height changes above the clicked path");
+		for (const width of [1440, 390]) for (const [filters, input, kept, live] of [
+			[["mLp0"], "", [], ""],
+			[["MLP0", "A5H"], "MLP6", ["A5H"], "MLP6"],
+			[["A5H"], " mLp0 ", ["A5H"], ""],
+		]) {
+			await viewport(width);
+			await evaluate(`(() => {
+				restoreSavedResult('path');onClickNode({id:'a'});selectPath('path-9');render();
+				document.querySelector('#path-sort button[value="absolute"]').click();
+				const search=document.querySelector('#path-search');
+				for(const term of ${JSON.stringify(filters)}) {
+					search.value=term;search.dispatchEvent(new Event('input'));
+					search.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter'}));
+				}
+				search.value=${JSON.stringify(input)};search.dispatchEvent(new Event('input'));
+			})()`);
+			const before = await evaluate(`(() => {
+				const list=document.querySelector('#path-list'),row=document.querySelector('.path-entry[data-path-id="path-4"]');
+				list.scrollTop+=row.getBoundingClientRect().top-list.getBoundingClientRect().top-25;
+				list.scrollIntoView({block:'center'});
+				const r=row.getBoundingClientRect(),heading=row.querySelector('.path-card-heading').getBoundingClientRect();
+				return {offset:r.top-list.getBoundingClientRect().top,scrollTop:list.scrollTop,
+					x:${width === 1440} ? heading.left+10 : r.left+5,y:${width === 1440} ? heading.top+3 : r.top+10,
+					summary:row.querySelector('.path-card-summary').textContent};
+			})()`);
+			assert.ok(before.scrollTop > 0);
+			assert.match(before.summary, /Removed MLP0/);
+			await clickAt(before.x, before.y);
+			await evaluate(`new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))`);
+			const after = await evaluate(`(() => {
+				const list=document.querySelector('#path-list'),row=document.querySelector('.path-entry[data-path-id="path-4"]');
+				return {offset:row.getBoundingClientRect().top-list.getBoundingClientRect().top,scrollTop:list.scrollTop,
+					selection:state.pathExplorer.selectedId,selected:row.dataset.selected,order:state.pathExplorer.sortOrder,
+					summary:row.querySelector('.path-card-summary').textContent,
+					filters:[...document.querySelectorAll('.path-search-chip > span')].map(n=>n.textContent),
+					input:document.querySelector('#path-search').value,count:document.querySelector('#path-search-count').textContent,
+					tags:[...row.querySelectorAll('.path-contains-tag')].map(n=>n.textContent),
+					removedBold:document.querySelectorAll('.path-card-summary strong').length};
+			})()`);
+			assert.ok(Math.abs(after.offset-before.offset)<1,
+				`dropping removal-only filters preserves the clicked row at ${width}px: ${JSON.stringify({before,after})}`);
+			assert.ok(after.scrollTop > 0);
+			assert.equal(after.selection, "path-4"); assert.equal(after.selected, "true");
+			assert.equal(after.summary, "Selected reference"); assert.equal(after.order, "absolute");
+			assert.deepEqual(after.filters, kept); assert.equal(after.input, live);
+			assert.equal(after.count, "9 / 9 paths", "the reference remains visible through the compatible filters");
+			assert.deepEqual(after.tags, kept.length ? ["A5H9", ...(live ? ["MLP6"] : [])] : []);
+			if (!kept.length) assert.equal(after.removedBold, 0, "dropping every filter clears search highlighting");
+		}
+		await viewport(1440);
+		await evaluate(`restoreSavedResult('path');onClickNode({id:'a'});render();window.scrollTo(0,0)`);
+		// Actual typing filters only the cards, without replacing the selected diagram.
+		await evaluate(`document.querySelector('#path-sort button[value="signed"]').click();
+			globalThis.searchDiagram=document.querySelector('#selected-path-diagram').firstElementChild;
+			document.querySelector('#path-search').focus()`);
+		await send("Input.insertText", { text: "mLp0" });
+		const searchMatch = await evaluate(`(() => {
+			const summary=document.querySelector('.path-card-summary');
+			return {ids:[...document.querySelectorAll('.path-select')].map(n=>n.dataset.pathId),
+				count:document.querySelector('#path-search-count').textContent,description:summary.textContent,
+				bold:[...summary.querySelectorAll('strong')].map(n=>n.textContent),
+				normalWeight:getComputedStyle(summary).fontWeight,
+				contains:document.querySelectorAll('.path-card-contains:not([hidden])').length,
+				background:getComputedStyle(summary).backgroundColor,borderWidth:getComputedStyle(summary).borderTopWidth,
+				padding:getComputedStyle(summary).padding,routes:document.querySelectorAll('.path-card-route').length,
+				sameDiagram:searchDiagram===document.querySelector('#selected-path-diagram').firstElementChild,
+				placeholder:document.querySelector('#path-search').placeholder,
+				overflow:document.querySelector('#path-list').scrollWidth>document.querySelector('#path-list').clientWidth};
+		})()`);
+		assert.deepEqual(searchMatch.ids, ["path-9"]);
+		assert.equal(searchMatch.count, "1 / 9 paths");
+		assert.equal(searchMatch.description, "Added MLP0@0");
+		assert.deepEqual(searchMatch.bold, ["MLP0"]);
+		assert.equal(searchMatch.normalWeight, "400");
+		assert.equal(searchMatch.contains, 0, "typing highlights descriptions without adding Contains tags");
+		assert.equal(searchMatch.background, "rgba(0, 0, 0, 0)");
+		assert.equal(searchMatch.borderWidth, "0px");
+		assert.equal(searchMatch.padding, "0px");
+		assert.equal(searchMatch.routes, 0);
+		assert.equal(searchMatch.sameDiagram, true);
+		assert.equal(searchMatch.placeholder, "Search component (e.g. A10H7)");
+		assert.equal(searchMatch.overflow, false);
+		for (const key of ["view", "selection", "geometry", "lanes"]) assert.equal((await measure())[key], initial[key], key);
+		await evaluate(`document.querySelector('.path-select').click();render()`);
+		assert.deepEqual(await evaluate(`[...document.querySelectorAll('.path-contains-tag')].map(n=>n.textContent)`), ["MLP0"],
+			"selecting a live-search result enables its otherwise hidden component tag without Enter");
+		assert.equal(await evaluate(`document.querySelector('#path-search').value`), "mLp0");
+		assert.equal(await evaluate(`document.querySelectorAll('.path-search-chip').length`), 0);
+		assert.deepEqual(await evaluate(`(() => {
+			const alternative=document.querySelector('.path-select[data-path-id="path-1"]');
+			return {count:document.querySelector('#path-search-count').textContent,
+				description:alternative.querySelector('.path-card-summary').textContent,
+				bold:[...alternative.querySelectorAll('.path-card-summary strong')].map(n=>n.textContent),
+				tags:[...alternative.querySelectorAll('.path-contains-tag')].map(n=>n.textContent)};
+		})()`), {count:"9 / 9 paths",description:"Removed MLP0@0",bold:["MLP0"],tags:[]},
+			"selecting a live-search reference includes and highlights its removal-only alternatives, without Contains tags");
+		await evaluate(`document.querySelector('.path-select[data-path-id="path-1"]').click();render();document.querySelector('#path-search').focus()`);
+		assert.equal(await evaluate(`document.querySelector('#path-search-count').textContent`), "9 / 9 paths",
+			"selecting the removal-only alternative clears the incompatible live query");
+		assert.equal(await evaluate(`document.querySelector('#path-search').value`), "");
+		assert.equal(await evaluate(`document.querySelector('.path-select[aria-pressed="true"]').dataset.pathId`), "path-1");
+		await send("Input.insertText", { text: "mLp0" });
+		await pressKey("Backspace", 8);
+		assert.equal(await evaluate(`document.querySelector('#path-search').value`), "mLp");
+		assert.equal(await evaluate(`document.querySelector('#path-search-count').textContent`), "9 / 9 paths");
+		assert.equal(await evaluate(`document.querySelectorAll('.path-card-contains:not([hidden])').length`), 0,
+			"editing a previously selected live query does not promote the new text");
+		await send("Input.insertText", { text: "0" });
+		const taggedSearch = () => evaluate(`({
+			filters:[...document.querySelectorAll('.path-search-chip > span')].map(n=>n.textContent),
+			value:document.querySelector('#path-search').value,focus:document.activeElement.id,
+			placeholder:document.querySelector('#path-search').placeholder,
+			ids:[...document.querySelectorAll('.path-select')].map(n=>n.dataset.pathId)
+		})`);
+		await pressKey("Enter", 13, "\r");
+		assert.deepEqual(await taggedSearch(), { filters: ["mLp0"], value: "", focus: "path-search",
+			placeholder: "Add component...", ids: ["path-9"] });
+		assert.equal(await evaluate(`document.querySelectorAll('.path-card-contains:not([hidden])').length`), 0,
+			"the Added MLP0 description already explains the confirmed match");
+		const inspectContains = () => evaluate(`(() => {
+			const heading=document.querySelector('.path-card-heading'),contains=document.querySelector('.path-card-contains'),
+				summary=document.querySelector('.path-card-summary'),tag=contains.querySelector('.path-contains-tag'),
+				match=summary.querySelector('strong'),style=getComputedStyle(tag);
+			return {label:contains.firstElementChild.textContent,tags:[...contains.querySelectorAll('.path-contains-tag')].map(n=>n.textContent),
+				position:contains.previousElementSibling===heading && contains.nextElementSibling===summary,
+				separated:contains.getBoundingClientRect().top>=heading.getBoundingClientRect().bottom
+					&& summary.getBoundingClientRect().top>=contains.getBoundingClientRect().bottom,
+				bold:[...summary.querySelectorAll('strong')].map(n=>n.textContent),weight:getComputedStyle(match).fontWeight,
+				sameColor:getComputedStyle(match).color===getComputedStyle(summary).color,
+				noninteractive:tag.tagName==='SPAN' && !tag.hasAttribute('tabindex') && tag.querySelectorAll('button').length===0,
+				background:style.backgroundColor,border:style.borderTopWidth,borderStyle:style.borderTopStyle,
+				neutral:style.borderTopColor===getComputedStyle(document.querySelector('.path-search-chip')).borderTopColor,
+				padding:style.padding,radius:style.borderRadius,size:style.fontSize,
+				rowBackground:getComputedStyle(contains).backgroundColor,rowBorder:getComputedStyle(contains).borderTopWidth};
+		})()`);
+		const confirmedNames = [];
+		for (const [term, name] of [["A5H", "A5H9"], ["MLP6", "MLP6"]]) {
+			await send("Input.insertText", { text: term });
+			assert.deepEqual((await taggedSearch()).ids, ["path-9"], "live text is an additional component filter");
+			assert.deepEqual(await evaluate(`[...document.querySelectorAll('.path-contains-tag')].map(n=>n.textContent)`), confirmedNames);
+			await pressKey("Enter", 13, "\r");
+			confirmedNames.push(name);
+			assert.deepEqual(await evaluate(`[...document.querySelectorAll('.path-contains-tag')].map(n=>n.textContent)`), confirmedNames);
+		}
+		const confirmedMatch = await inspectContains();
+		assert.deepEqual(confirmedMatch.tags, ["A5H9", "MLP6"]);
+		assert.equal(confirmedMatch.label, "Contains:");
+		assert.equal(confirmedMatch.position, true); assert.equal(confirmedMatch.separated, true);
+		assert.deepEqual(confirmedMatch.bold, ["MLP0"]); assert.equal(confirmedMatch.weight, "700");
+		assert.equal(confirmedMatch.sameColor, true); assert.equal(confirmedMatch.noninteractive, true);
+		assert.equal(confirmedMatch.background, "rgba(0, 0, 0, 0)"); assert.equal(confirmedMatch.border, "1px");
+		assert.equal(confirmedMatch.borderStyle, "solid"); assert.equal(confirmedMatch.neutral, true);
+		assert.equal(confirmedMatch.padding, "0px 3px"); assert.equal(confirmedMatch.radius, "4px"); assert.equal(confirmedMatch.size, "10px");
+		assert.equal(confirmedMatch.rowBackground, "rgba(0, 0, 0, 0)"); assert.equal(confirmedMatch.rowBorder, "0px");
+		await send("Input.insertText", { text: " MLP0 " });
+		await pressKey("Enter", 13, "\r");
+		await pressKey("Enter", 13, "\r");
+		assert.deepEqual(await taggedSearch(), { filters: ["mLp0", "A5H", "MLP6"], value: "", focus: "path-search",
+			placeholder: "Add component...", ids: ["path-9"] });
+		await evaluate(`document.querySelector('.path-select').click()`);
+		assert.deepEqual(await evaluate(`[...document.querySelector('.path-select[data-path-id="path-9"]').querySelectorAll('.path-contains-tag')].map(n=>n.textContent)`), ["MLP0", "A5H9", "MLP6"],
+			"selecting this path hides Added operations and reveals its previously redundant match");
+		assert.equal(await evaluate(`document.querySelector('.path-select[aria-pressed="true"] .path-card-summary').textContent`), "Selected reference");
+		assert.equal((await taggedSearch()).ids.length, 9);
+		assert.deepEqual(await evaluate(`[...document.querySelector('.path-select[data-path-id="path-1"]').querySelectorAll('.path-contains-tag')].map(n=>n.textContent)`), ["A5H9", "MLP6"],
+			"confirmed shared filters still get tags, but the removal-only MLP0 filter never does");
+		assert.deepEqual((await taggedSearch()).filters, ["mLp0", "A5H", "MLP6"]);
+		await evaluate(`selectPath('path-1',true);render()`);
+		assert.deepEqual(await evaluate(`[...document.querySelectorAll('.path-contains-tag')].map(n=>n.textContent)`), ["A5H9", "MLP6"]);
+		const removePoint = await evaluate(`(() => {
+			const r=document.querySelector('.path-search-chip button').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2];
+		})()`);
+		await clickAt(...removePoint);
+		assert.deepEqual((await taggedSearch()).filters, ["A5H", "MLP6"]);
+		assert.equal((await taggedSearch()).ids.length, 9, "shared components still qualify paths with no corresponding operation text");
+		assert.equal((await taggedSearch()).focus, "path-search");
+		for (const key of ["view", "selection", "geometry", "lanes"]) assert.equal((await measure())[key], initial[key], key);
+		await evaluate(`document.querySelector('#path-search').select()`);
+		await send("Input.insertText", { text: "missing-component" });
+		assert.deepEqual(await evaluate(`({
+			count:document.querySelector('#path-search-count').textContent,
+			message:document.querySelector('#path-search-empty').textContent,
+			hidden:document.querySelector('#path-search-empty').hidden,
+			cards:document.querySelectorAll('.path-select').length
+		})`), { count: "0 / 9 paths", message: "No matching paths found", hidden: false, cards: 0 });
+		const clearPoint = await evaluate(`(() => {
+			const r=document.querySelector('#path-search-clear').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2];
+		})()`);
+		await clickAt(...clearPoint);
+		assert.deepEqual(await evaluate(`({
+			value:document.querySelector('#path-search').value,focus:document.activeElement.id,
+			filters:document.querySelectorAll('.path-search-chip').length,
+			count:document.querySelector('#path-search-count').textContent,
+			routes:document.querySelectorAll('.path-card-route').length,
+			bold:document.querySelectorAll('.path-card-summary strong').length,
+			contains:document.querySelectorAll('.path-card-contains:not([hidden])').length,
+			first:document.querySelector('.path-select').dataset.pathId,order:state.pathExplorer.sortOrder
+		})`), { value: "", focus: "path-search", filters: 0, count: "9 / 9 paths", routes: 0, bold: 0, contains: 0, first: "path-8", order: "signed" });
+		for (const term of ["A5H", "MLP6", "EMB"]) {
+			await send("Input.insertText", { text: term });
+			await pressKey("Enter", 13, "\r");
+		}
+		await send("Input.insertText", { text: "mLp0" });
+		assert.equal((await taggedSearch()).ids.length, 1);
+		await pressKey("Backspace", 8);
+		assert.deepEqual((await taggedSearch()).filters, ["A5H", "MLP6", "EMB"]);
+		assert.equal((await taggedSearch()).value, "mLp", "native Backspace deletes text rather than a chip");
+		assert.equal((await taggedSearch()).ids.length, 9);
+		await evaluate(`document.querySelector('#path-search').select()`);
+		await pressKey("Backspace", 8);
+		assert.equal((await taggedSearch()).value, "");
+		assert.equal((await taggedSearch()).filters.length, 3, "deleting selected input text does not remove a chip");
+		await evaluate(`document.querySelector('#path-sort-toggle').focus()`);
+		await pressKey("Backspace", 8);
+		assert.equal((await taggedSearch()).filters.length, 3, "Backspace outside the search leaves filters intact");
+		await evaluate(`document.querySelector('#path-search').focus()`);
+		for (const filters of [["A5H", "MLP6"], ["A5H"], []]) {
+			await pressKey("Backspace", 8);
+			const current = await taggedSearch();
+			assert.deepEqual(current.filters, filters);
+			assert.equal(current.focus, "path-search");
+			assert.equal(current.value, "");
+			assert.equal(current.ids.length, 9);
+			assert.equal(await evaluate(`document.querySelector('#path-search-count').textContent`), "9 / 9 paths");
+		}
+		assert.equal(await evaluate(`document.querySelector('#path-search').placeholder`), "Search component (e.g. A10H7)");
+		assert.equal(await evaluate(`document.querySelectorAll('.path-card-contains:not([hidden])').length`), 0);
+		await send("Input.insertText", { text: "A5H" });
+		await pressKey("Enter", 13, "\r");
+		await send("Input.insertText", { text: "MLP6" });
+		await evaluate(`document.querySelector('.path-select[data-path-id="path-9"]').click();render()`);
+		assert.deepEqual((await taggedSearch()).filters, ["A5H"]);
+		assert.equal((await taggedSearch()).value, "MLP6");
+		assert.deepEqual(await evaluate(`[...document.querySelector('.path-select[data-path-id="path-9"]').querySelectorAll('.path-contains-tag')].map(n=>n.textContent)`),
+			["A5H9", "MLP6"]);
+		await evaluate(`document.querySelector('#grid .chip[data-id="b"]').dispatchEvent(new MouseEvent('click',{bubbles:true}));render()`);
+		assert.deepEqual((await taggedSearch()).filters, []);
+		assert.equal((await taggedSearch()).value, "");
+		assert.equal((await taggedSearch()).placeholder, "Search component (e.g. A10H7)");
+		assert.deepEqual((await taggedSearch()).ids, ["path-9"]);
+		assert.equal(await evaluate(`document.querySelector('#path-heading').textContent`), "Paths through MLP0");
+		assert.equal(await evaluate(`document.querySelector('#path-search-count').textContent`), "1 / 1 paths");
+		assert.equal(await evaluate(`document.querySelectorAll('.path-card-summary strong,.path-card-contains:not([hidden])').length`), 0);
+		await evaluate(`document.querySelector('#grid .chip[data-id="a"]').dispatchEvent(new MouseEvent('click',{bubbles:true}));render()`);
+		for (const key of ["view", "selection", "geometry", "lanes"]) assert.equal((await measure())[key], initial[key], key);
+		await evaluate(`document.querySelector('#path-sort button[value="discovery"]').click()`);
+		await evaluate(`(() => {
+			const input=document.querySelector('#path-search');
+			for(const term of ['A5H9','MLP6','EMB','FINAL','A5','H9']) {
+				input.value=term;input.dispatchEvent(new Event('input'));
+				input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
+			}
+		})()`);
+		for (const theme of ["light", "dark"]) for (const width of [1440, 1101, 900, 390, 320]) {
+			await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+			await viewport(width);
+			const filtered = await evaluate(`(() => {
+				const input=document.querySelector('#path-search');input.value='a5h';input.dispatchEvent(new Event('input'));
+				const list=document.querySelector('#path-list'),row=document.querySelector('#path-search-row');
+				const chips=[...document.querySelectorAll('.path-search-chip')],terms=document.querySelector('.path-search-terms');
+				list.scrollTop=10000;
+				return {overflow:list.scrollWidth>list.clientWidth || row.scrollWidth>row.clientWidth || terms.scrollWidth>terms.clientWidth,
+					filters:chips.map(n=>n.querySelector('span').textContent),
+					alignment:chips.map(n=>{
+						const label=n.querySelector('span').getBoundingClientRect(),remove=n.querySelector('button').getBoundingClientRect(),
+							style=getComputedStyle(n.querySelector('button'));
+						return {centerDifference:Math.abs(label.y+label.height/2-remove.y-remove.height/2),
+							gap:remove.left-label.right,display:style.display,align:style.alignItems,justify:style.justifyContent,
+							width:remove.width,height:remove.height};
+					}),
+					contains:[...list.querySelectorAll('.path-card-contains:not([hidden])')].map(n=>({
+						id:n.closest('.path-select').dataset.pathId,
+						names:[...n.querySelectorAll('.path-contains-tag')].map(tag=>tag.textContent),
+						overflow:n.scrollWidth>n.clientWidth,
+						styled:[...n.querySelectorAll('.path-contains-tag')].every(tag=>{
+							const style=getComputedStyle(tag);return style.backgroundColor==='rgba(0, 0, 0, 0)'
+								&& style.borderTopWidth==='1px' && style.borderTopColor===getComputedStyle(chips[0]).borderTopColor
+								&& !tag.hasAttribute('tabindex') && tag.querySelectorAll('button').length===0;
+						})})),
+					wrapped:input.getBoundingClientRect().top>=chips[0].getBoundingClientRect().bottom,
+					pageWidth:document.documentElement.scrollWidth,count:document.querySelector('#path-search-count').textContent,
+					bold:[...list.querySelectorAll('.path-card-summary strong')].map(n=>n.textContent),
+					routes:list.querySelectorAll('.path-card-route').length,
+					scrollStyle:getComputedStyle(list).overflowY,scrollTop:list.scrollTop,
+					height:list.clientHeight,scrollHeight:list.scrollHeight,
+					colors:[...list.querySelectorAll('.path-card-summary strong')].every(n=>getComputedStyle(n).color===getComputedStyle(n.parentElement).color)};
+			})()`);
+			assert.equal(filtered.overflow, false, `${theme} ${width}px search overflow`);
+			assert.ok(filtered.pageWidth <= width);
+			assert.equal(filtered.count, "9 / 9 paths");
+			assert.ok(filtered.bold.length > 0 && filtered.bold.every(name=>["A5H9","MLP6","EMB","FINAL"].includes(name)));
+			assert.deepEqual(filtered.filters, ["A5H9", "MLP6", "EMB", "FINAL", "A5", "H9"]);
+			for (const alignment of filtered.alignment) {
+				assert.ok(alignment.centerDifference < .5, `chip label and removal icon share a vertical center: ${theme} ${width}px`);
+				assert.ok(Math.abs(alignment.gap - 3) < .5);
+				assert.equal(alignment.display, "flex"); assert.equal(alignment.align, "center"); assert.equal(alignment.justify, "center");
+				assert.equal(alignment.width, 16); assert.equal(alignment.height, 16);
+			}
+			assert.equal(filtered.contains.length, 9);
+			const expectedContains = {
+				"path-1": ["EMB", "A5H9", "MLP6", "FINAL"], "path-2": ["MLP6", "FINAL"],
+				"path-3": ["EMB"], "path-4": ["MLP6", "FINAL"], "path-5": ["EMB", "MLP6", "FINAL"],
+				"path-6": ["MLP6", "FINAL"], "path-7": ["EMB", "A5H9", "MLP6", "FINAL"],
+				"path-8": ["MLP6", "FINAL"], "path-9": ["EMB", "A5H9", "MLP6", "FINAL"],
+			};
+			for (const contains of filtered.contains) {
+				assert.deepEqual(contains.names, expectedContains[contains.id]);
+				assert.equal(contains.overflow, false, `Contains tags wrap without overflow: ${theme} ${width}px`);
+				assert.equal(contains.styled, true);
+			}
+			if (width <= 390) assert.equal(filtered.wrapped, true, "chips and input wrap within the existing search field");
+			assert.equal(filtered.routes, 0);
+			assert.equal(filtered.colors, true);
+			assert.equal(filtered.scrollStyle, "auto");
+			assert.ok(filtered.height > 0);
+			if (width === 1440 || filtered.scrollHeight > filtered.height) assert.ok(filtered.scrollTop > 0, "filtered cards scroll inside the existing list");
+		}
+		await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+		await viewport(1440);
+		await evaluate(`document.querySelector('#path-search-clear').click();render()`);
 		const decoding = () => evaluate(`(() => {
 			const content=document.querySelector('#component-decoding-content');
 			const box=n=>{const r=n.getBoundingClientRect();return [r.x,r.y,r.width,r.height];};
@@ -737,6 +1138,7 @@ test("Inspector container width and Clear/header stability preserve manual circu
 							headingText:container.querySelector('.path-probability-heading').textContent,plot:rect(svg),
 							wide:panel.clientWidth-parseFloat(panelStyle.paddingLeft)-parseFloat(panelStyle.paddingRight)>=430,
 							card:rect(card),info:rect(info),chart:rect(container),selected:card.dataset.selected,
+							routes:card.querySelectorAll('.path-card-route').length,
 							scoreColor:getComputedStyle(card.querySelector('.path-score')).color,
 							border:[getComputedStyle(card).borderTopColor,getComputedStyle(card).borderRightColor,getComputedStyle(card).borderBottomColor,getComputedStyle(card).borderLeftColor],
 							chartInside:container.parentElement===card && card.contains(info),
@@ -794,7 +1196,7 @@ test("Inspector container width and Clear/header stability preserve manual circu
 				})()`);
 				assert.equal(guide.text, 'CleanPatchedTargetCounterfactualOther');
 				assert.equal(guide.parent, 'path-legend-row');
-				assert.deepEqual(guide.rowClasses,['path-heading-row','path-count-row','path-legend-row']);
+				assert.deepEqual(guide.rowClasses,['path-heading-row','path-legend-row','path-search-row','path-count-row']);
 				assert.deepEqual(guide.groups.map(n=>n.text),['SelectedAlternatives','CleanPatched','TargetCounterfactualOther']);
 				assert.deepEqual(guide.groups.map(n=>n.label),['Path highlighting','Probability conditions: fill styles','Token roles: bar colors']);
 				assert.deepEqual(guide.groups.map(n=>n.divider),['0px','1px','1px']);
@@ -813,13 +1215,14 @@ test("Inspector container width and Clear/header stability preserve manual circu
 					assert.ok(guide.context.y>=guide.title.bottom,'subtitle wraps below the title when needed');
 					assert.equal(guide.context.x,guide.headingText.x);
 				}
-				assert.ok(guide.count.right<=guide.sort.x && Math.abs(guide.sort.right-guide.rows[1].right)<.5);
-				for(let i=1;i<3;i++) assert.ok(guide.rows[i].y>=guide.rows[i-1].bottom && guide.rows[i].y-guide.rows[i-1].bottom<=6,'three tightly spaced header rows');
-				if(guide.rows[2].width>=440) {
+				assert.ok(guide.count.right<=guide.sort.x && Math.abs(guide.sort.right-guide.rows[3].right)<.5);
+				for(let i=1;i<4;i++) assert.ok(guide.rows[i].y>=guide.rows[i-1].bottom && guide.rows[i].y-guide.rows[i-1].bottom<=6,'tightly spaced header rows');
+				if(guide.rows[1].width>=440) {
 					assert.equal(new Set(guide.groups.map(n=>n.box.y)).size,1,'combined legend fits on one row when width permits');
-					assert.ok(guide.header.height<100,'compact header is shorter than the previous stacked title/context/legends');
+					assert.ok(guide.header.height<130,'header remains compact with component search');
 				}
-				for(const group of guide.groups) assert.ok(group.box.x>=guide.rows[2].x && group.box.right<=guide.rows[2].right+.5,'legend groups wrap without overflow');
+				for(const group of guide.groups) assert.ok(group.box.x>=guide.rows[1].x && group.box.right<=guide.rows[1].right+.5,'legend groups wrap without overflow');
+				assert.ok(guide.rows[2].bottom<=guide.rows[3].y,'search sits between the legend and sorting controls');
 				assert.equal(guide.metricWidth, 1); assert.equal(guide.metricHeight, 1);
 				const patternIds = plots.flatMap((p) => p.patterns);
 				assert.equal(new Set(patternIds).size, patternIds.length);
@@ -849,6 +1252,7 @@ test("Inspector container width and Clear/header stability preserve manual circu
 					}
 					assert.equal(p.chartInside, true);
 					assert.equal(p.scrolling, false, "no additional nested scrolling in cards");
+					assert.equal(p.routes, 0, "the original card layout is restored without a search");
 					if (p.wide) {
 						assert.ok(Math.abs(p.info[1] - p.chart[1]) < 1, `wide cards must use two columns: ${context}`);
 						assert.ok(p.chart[0] >= p.info[0] + p.info[2], `side-by-side sections: ${context}`);
